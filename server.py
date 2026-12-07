@@ -1,12 +1,12 @@
-"""TAG BATTLE v11.2: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v11.2.1: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
 DT=1/60
-MAPS={'classic': [[20, 680, 1060, 20], [140, 570, 310, 12], [650, 570, 310, 12], [395, 460, 310, 12], [100, 350, 260, 12], [740, 350, 260, 12], [390, 240, 320, 12], [120, 175, 180, 12], [800, 175, 180, 12]], 'zigzag': [[20, 680, 1060, 20], [70, 570, 250, 12], [780, 570, 250, 12], [265, 450, 235, 12], [600, 450, 235, 12], [65, 330, 235, 12], [800, 330, 235, 12], [250, 210, 235, 12], [615, 210, 235, 12], [485, 555, 130, 12], [485, 310, 130, 12]], 'towers': [[20, 680, 1060, 20], [170, 565, 760, 12], [280, 450, 540, 12], [390, 335, 320, 12], [485, 220, 130, 12], [45, 465, 100, 12], [955, 465, 100, 12], [140, 350, 100, 12], [860, 350, 100, 12]], 'ladder': [[20, 680, 1060, 20], [95, 555, 210, 12], [440, 555, 220, 12], [795, 555, 210, 12], [225, 430, 240, 12], [635, 430, 240, 12], [55, 305, 140, 12], [310, 305, 145, 12], [645, 305, 145, 12], [905, 305, 140, 12], [45, 190, 105, 12], [250, 190, 105, 12], [495, 190, 110, 12], [745, 190, 105, 12], [950, 190, 105, 12]], 'frost': [[20, 680, 1060, 20], [100, 560, 230, 12], [770, 560, 230, 12], [290, 440, 230, 12], [580, 440, 230, 12], [105, 320, 230, 12], [765, 320, 230, 12], [290, 200, 230, 12], [580, 200, 230, 12], [465, 560, 170, 12], [465, 320, 170, 12], [70, 200, 130, 12], [900, 200, 130, 12]]}
-RULES={'zigzag': {'oneWay': [3, 4, 7, 8, 9, 10], 'moving': {'9': [30, 360, 0], '10': [40, 360, 180]}}, 'frost': {'ice': [1, 2, 5, 6], 'blink': {'9': 0, '10': 180, '11': 90, '12': 270}}}
+MAPS={'classic': [[20, 680, 1060, 20], [140, 570, 310, 12], [650, 570, 310, 12], [395, 460, 310, 12], [100, 350, 260, 12], [740, 350, 260, 12], [390, 240, 320, 12], [120, 175, 180, 12], [800, 175, 180, 12]], 'zigzag': [[20, 680, 1060, 20], [70, 570, 250, 12], [780, 570, 250, 12], [265, 450, 235, 12], [600, 450, 235, 12], [65, 330, 235, 12], [800, 330, 235, 12], [250, 210, 235, 12], [615, 210, 235, 12], [485, 555, 130, 12], [485, 310, 130, 12]], 'towers': [[20, 680, 1060, 20], [170, 565, 760, 12], [280, 450, 540, 12], [390, 335, 320, 12], [485, 220, 130, 12], [45, 465, 100, 12], [955, 465, 100, 12], [140, 350, 100, 12], [860, 350, 100, 12]], 'ladder': [[20, 680, 1060, 20], [95, 555, 210, 12], [440, 555, 220, 12], [795, 555, 210, 12], [225, 430, 240, 12], [635, 430, 240, 12], [55, 305, 140, 12], [310, 305, 145, 12], [645, 305, 145, 12], [905, 305, 140, 12], [45, 190, 105, 12], [250, 190, 105, 12], [495, 190, 110, 12], [745, 190, 105, 12], [950, 190, 105, 12]], 'frost': [[20, 680, 1060, 20], [90, 560, 210, 12], [800, 560, 210, 12], [250, 440, 180, 12], [650, 440, 180, 12], [80, 320, 210, 12], [810, 320, 210, 12], [250, 200, 180, 12], [650, 200, 180, 12], [455, 560, 130, 12], [455, 320, 130, 12], [70, 200, 110, 12], [920, 200, 110, 12]]}
+RULES={'zigzag': {'oneWay': [3, 4, 7, 8, 9, 10], 'moving': {'9': [30, 360, 0], '10': [40, 360, 180]}}, 'frost': {'ice': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 'blink': {'9': 0, '10': 180, '11': 90, '12': 270}}}
 for _rule in RULES.values():
     for _name in ('moving','blink'):
         if _name in _rule: _rule[_name]={int(k):v for k,v in _rule[_name].items()}
@@ -291,7 +291,7 @@ def remove_room(r,reason):
 async def handler(ws):
     path=ws.request.path.split('?')[0]
     if path!='/ws112':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v11.2'); return
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v11.2.1'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -381,11 +381,11 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws112'): return connection.respond(200,'TAG BATTLE v11.2 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws112'): return connection.respond(200,'TAG BATTLE v11.2.1 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v11.2 listening',flush=True)
+        print('TAG BATTLE v11.2.1 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
