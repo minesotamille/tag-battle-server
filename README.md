@@ -1,3 +1,3 @@
-TAG BATTLE v11.1
+TAG BATTLE v11.2
 
-Overwrite server.py; dependencies unchanged. WebSocket /ws111; health: TAG BATTLE v11.1 server ready. Internal map key towers now represents Pyramid. Both client and server must be updated together.
+Overwrite server.py; dependencies unchanged. WebSocket /ws112; health: TAG BATTLE v11.2 server ready. Internal map key towers now represents Pyramid. Both client and server must be updated together.
