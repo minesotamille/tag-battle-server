@@ -1,4 +1,4 @@
-"""TAG BATTLE v10: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v10.1: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -118,7 +118,10 @@ def activate(r,i):
     r['cd'][i]=CDMAX[i]; event(r,n)
     if n=='Ghost': a['ghost']=3
     elif n=='Shrink': a['size']=15; a['resize']=3
-    elif n=='Snowball': r['shots'].extend(dict(x=a['x'],y=a['y']-a['size']/2,d=d,t=1.3) for d in (-1,1))
+    elif n=='Snowball':
+        for d in (-1,1):
+            r['entitySeq']=r.get('entitySeq',0)+1
+            r['shots'].append(dict(id=r['entitySeq'],x=a['x'],y=a['y']-a['size']/2,d=d,t=1.3))
     elif n=='Swap':
         for k in ('x','y','vy'): a[k],b[k]=b[k],a[k]
         for q in (a,b): q['knock']=q['knockTime']=0; safe(q); q['tele']+=1
@@ -132,7 +135,7 @@ def activate(r,i):
     elif n=='Speed': b['boost']=3
     elif n=='Recall': r['recall']=dict(x=b['x'],y=b['y'],t=2)
     elif n=='Giant': b['size']=60; b['resize']=4; safe(b); b['tele']+=1
-    elif n=='Clone': r['clone']=player(b['x'],'clone'); r['clone']['y']=b['y']; safe(r['clone']); r['cloneTime']=8; r['cloneAI']={}
+    elif n=='Clone': r['entitySeq']=r.get('entitySeq',0)+1; r['clone']=player(b['x'],'clone'); r['clone']['id']=r['entitySeq']; r['clone']['y']=b['y']; safe(r['clone']); r['cloneTime']=8; r['cloneAI']={}
     elif n=='Blast': r['blast']=dict(x=b['x'],y=b['y']-b['size']/2,t=1); b['stun']=1
     return True
 
@@ -187,7 +190,7 @@ def room_send(r,obj): broadcast(list(r['clients'].values()),pack(obj))
 def state(r,role):
     a=r['a']
     if role=='oni' and a['ghost'] and not r['winner']: a=dict(kind='runner',hidden=True,size=a['size'])
-    return dict(type='state',a=a,b=r['b'],elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],tick=r['ticks'],round=r['round'],acks={side:i['ack'] for side,i in r['inputs'].items()},names=r['names'],cd=r['cd'],cdmax=CDMAX,shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],events=r['events'])
+    return dict(type='state',a=a,b=r['b'],elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],tick=r['ticks'],round=r['round'],acks={side:i['ack'] for side,i in r['inputs'].items()},moves={side:i['move'] for side,i in r['inputs'].items()},names=r['names'],cd=r['cd'],cdmax=CDMAX,shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],events=r['events'])
 def send_state(r):
     for slot,ws in r['clients'].items(): broadcast([ws],pack(state(r,r['roles'][slot])))
     r['events']=[]
@@ -204,7 +207,7 @@ def begin(r,rematch=False):
         r['roles'][0]=secrets.choice(('runner','oni')); r['roles'][1]=other(r['roles'][0])
     runner=r['roles'].index('runner'); oni=1-runner
     names=[CHOICES[i][r['loadouts'][runner if i<2 else oni][i]] for i in range(4)]
-    r.update(a=player(180,'runner'),b=player(920,'oni'),inputs={x:new_input() for x in ('runner','oni')},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=False,round=r['round']+1,names=names,cd=[3,5,0 if names[2]=='Mine' else 3,5],shots=[],mines=[],fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[])
+    r.update(a=player(180,'runner'),b=player(920,'oni'),inputs={x:new_input() for x in ('runner','oni')},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=False,round=r['round']+1,names=names,cd=[3,5,0 if names[2]=='Mine' else 3,5],shots=[],mines=[],fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0)
     for slot,ws in r['clients'].items():
         broadcast([ws],pack(dict(type='start',code=r['code'],role=r['roles'][slot],state=state(r,r['roles'][slot]))))
 def remove_room(r,reason):
@@ -213,8 +216,8 @@ def remove_room(r,reason):
 
 async def handler(ws):
     path=ws.request.path.split('?')[0]
-    if path!='/ws10':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v10'); return
+    if path!='/ws101':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v10.1'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -295,17 +298,17 @@ async def tick_loop():
             r['ticks']+=1; update_effects(r)
             if now-r['start']>3600: remove_room(r,'expired'); continue
             if r['winner']: r['phase']='result'; r['updated']=now
-            if r['ticks']%3==0 or r['winner']: send_state(r)
+            if r['ticks']%2==0 or r['winner']: send_state(r)
         next_tick+=DT
         if next_tick<time.monotonic()-.1: next_tick=time.monotonic()
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10'): return connection.respond(200,'TAG BATTLE v10 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101'): return connection.respond(200,'TAG BATTLE v10.1 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v10 listening',flush=True)
+        print('TAG BATTLE v10.1 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
