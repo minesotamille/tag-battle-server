@@ -1,4 +1,3 @@
-TAG BATTLE v11
+TAG BATTLE v11.1
 
-Render: overwrite server.py in existing repo. No dependencies changed. WebSocket /ws11. Health: TAG BATTLE v11 server ready.
-Map setting is leader-only: classic, zigzag, towers, random. Random selects at battle start; rematch preserves the same map. Server selects authoritative geometry per room per tick.
+Overwrite server.py; dependencies unchanged. WebSocket /ws111; health: TAG BATTLE v11.1 server ready. Internal map key towers now represents Pyramid. Both client and server must be updated together.
