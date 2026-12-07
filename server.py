@@ -1,4 +1,4 @@
-"""TAG BATTLE v9: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v9.2: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -33,19 +33,32 @@ def pack(obj): return json.dumps(obj,separators=(',',':'))
 async def send(ws,obj): await ws.send(pack(obj))
 def room_send(r,obj): broadcast(list(r['clients'].values()),pack(obj))
 def state(r):
-    return dict(type='state',a=r['a'],b=r['b'],elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],tick=r['ticks'])
+    return dict(type='state',a=r['a'],b=r['b'],elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],tick=r['ticks'],round=r['round'],acks={side:i['ack'] for side,i in r['inputs'].items()})
 
-def new_input(): return dict(move=0,jump=False,last=time.monotonic())
-
+def new_input(): return dict(move=0,jump=False,last=time.monotonic(),seq=0,ack=0)
+def other(role): return 'oni' if role=='runner' else 'runner'
+def lobby(r,notice=''):
+    r.update(phase='lobby',ready=False,votes=set(),updated=time.monotonic(),revision=r['revision']+1)
+    publish(r,notice)
+def publish(r,notice=''):
+    for slot,ws in r['clients'].items():
+        broadcast([ws],pack(dict(type='lobby',code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),roles=r['roles'],random=r['random'],limit=r['limit'],ready=r['ready'],revision=r['revision'],notice=notice)))
+def begin(r,rematch=False):
+    if not rematch and r['random']:
+        r['roles'][0]=secrets.choice(('runner','oni')); r['roles'][1]=other(r['roles'][0])
+    r.update(a=player(180,'runner'),b=player(920,'oni'),inputs={x:new_input() for x in ('runner','oni')},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=False,round=r['round']+1)
+    initial=state(r)
+    for slot,ws in r['clients'].items():
+        broadcast([ws],pack(dict(type='start',code=r['code'],role=r['roles'][slot],state=initial)))
 def remove_room(r,reason):
-    rooms.pop(r['code'],None)
-    r['closed']=True
+    rooms.pop(r['code'],None); r['closed']=True
     room_send(r,dict(type='ended',reason=reason))
 
 async def handler(ws):
-    if ws.request.path.split('?')[0]!='/ws':
-        await ws.close(1008,'Use /ws'); return
-    room=None; role=None; window=time.monotonic(); count=0
+    path=ws.request.path.split('?')[0]
+    if path!='/ws92':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v9.2'); return
+    room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
             now=time.monotonic()
@@ -60,63 +73,78 @@ async def handler(ws):
                 await send(ws,dict(type='pong',id=m.get('id'))); continue
             if typ=='create' and room is None:
                 if len(rooms)>=MAX_ROOMS: await send(ws,dict(type='error',reason='busy')); continue
-                role=m.get('role'); limit=m.get('limit')
-                if role not in ('runner','oni') or limit not in (30,60,120,None) or isinstance(limit,bool):
-                    await send(ws,dict(type='error',reason='invalid')); continue
                 code=f'{secrets.randbelow(1000000):06d}'
                 while code in rooms: code=f'{secrets.randbelow(1000000):06d}'
-                room=dict(code=code,clients={role:ws},limit=limit,created=now,active=False,closed=False,inputs={},ticks=0,winner=None)
-                rooms[code]=room
-                await send(ws,dict(type='room',code=code,role=role,limit=limit)); continue
+                slot=0; room=dict(code=code,clients={0:ws},leader=0,roles=['runner','oni'],random=False,limit=60,updated=now,phase='lobby',closed=False,ready=False,revision=0,round=0,votes=set())
+                rooms[code]=room; publish(room); continue
             if typ=='join' and room is None:
                 code=m.get('code'); target=rooms.get(code) if isinstance(code,str) else None
-                if not target or target['closed'] or target['active'] or len(target['clients'])!=1:
+                if not target or target['closed'] or target['phase']!='lobby' or len(target['clients'])!=1:
                     await send(ws,dict(type='error',reason='not_found')); continue
-                room=target; role='oni' if 'runner' in room['clients'] else 'runner'; room['clients'][role]=ws
-                room.update(a=player(180,'runner'),b=player(920,'oni'),inputs={x:new_input() for x in ('runner','oni')},start=now+2,active=True)
-                for side,client in room['clients'].items():
-                    await send(client,dict(type='start',code=code,role=side,limit=room['limit'],state=state(room)))
-                continue
-            if typ=='input' and room and room['active'] and not room['closed'] and not room['winner']:
-                d=m.get('move'); inp=room['inputs'][role]
-                if type(d) is int and d in (-1,0,1): inp['move']=d; inp['last']=now; inp['jump']|=m.get('jump') is True and now>=room['start']
+                room=target; slot=1-room['leader']; room['clients'][slot]=ws; lobby(room); continue
+            if not room or room['closed']: continue
+            if typ=='leave': break
+            phase=room['phase']; leader=slot==room['leader']
+            if phase=='lobby':
+                if typ=='config' and leader:
+                    action=m.get('action'); changed=False
+                    if action=='swap': room['roles'].reverse(); room['random']=False; changed=True
+                    elif action=='random': room['random']=not room['random']; changed=True
+                    elif action=='limit' and type(m.get('limit')) is int and m['limit'] in (30,60,120) and room['limit']!=m['limit']:
+                        room['limit']=m['limit']; changed=True
+                    if changed: lobby(room)
+                elif typ=='ready' and not leader and len(room['clients'])==2 and m.get('revision')==room['revision']:
+                    room['ready']=m.get('ready') is True; room['updated']=now; publish(room)
+                elif typ=='start' and leader and len(room['clients'])==2 and room['ready'] and m.get('revision')==room['revision']:
+                    begin(room)
+            elif phase=='playing' and typ=='input' and m.get('round')==room['round']:
+                d=m.get('move'); seq=m.get('seq'); inp=room['inputs'][room['roles'][slot]]
+                if type(d) is int and d in (-1,0,1) and type(seq) is int and inp['seq']<seq<2**31:
+                    inp['move']=d; inp['last']=now; inp['seq']=seq; inp['jump']|=m.get('jump') is True and now>=room['start']
+            elif phase=='result' and m.get('round')==room['round']:
+                if typ=='lobby': lobby(room,'back')
+                elif typ=='rematch':
+                    room['votes'].add(slot); room['updated']=now
+                    if len(room['votes'])==2 and len(room['clients'])==2: begin(room,True)
+                    else: room_send(room,dict(type='votes',players=list(room['votes']),round=room['round']))
     except ConnectionClosed: pass
     finally:
         if room and not room['closed']:
-            room['clients'].pop(role,None); remove_room(room,'opponent_left')
+            room['clients'].pop(slot,None)
+            if not room['clients']: remove_room(room,'empty')
+            else:
+                if slot==room['leader']: room['leader']=next(iter(room['clients']))
+                lobby(room,'opponent_left')
 
 async def tick_loop():
     next_tick=time.monotonic()
     while True:
         now=time.monotonic()
         for r in list(rooms.values()):
-            if not r['active']:
-                if now-r['created']>600: remove_room(r,'expired')
-                continue
-            if r['winner']:
-                if now-r['finished']>120: remove_room(r,'expired')
+            if r['phase']!='playing':
+                if now-r['updated']>600: remove_room(r,'expired')
                 continue
             if now<r['start']: continue
             for side,k in [('runner','a'),('oni','b')]:
                 inp=r['inputs'][side]
                 if now-inp['last']>.4: inp['move']=0; inp['jump']=False
-                physics(r[k],inp['move'],inp['jump']); inp['jump']=False
+                physics(r[k],inp['move'],inp['jump']); inp['jump']=False; inp['ack']=inp['seq']
             r['ticks']+=1; a,b=r['a'],r['b']
             if abs(a['x']-b['x'])<30 and abs(a['y']-b['y'])<30: r['winner']='ONI WINS!'
             elif r['limit'] is not None and r['ticks']>=r['limit']*60: r['winner']='RUNNER WINS!'
             elif now-r['start']>3600: remove_room(r,'expired'); continue
-            if r['winner']: r['finished']=now
+            if r['winner']: r['phase']='result'; r['updated']=now
             if r['ticks']%3==0 or r['winner']: room_send(r,state(r))
         next_tick+=DT
         if next_tick<time.monotonic()-.1: next_tick=time.monotonic()
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0]!='/ws': return connection.respond(200,'TAG BATTLE v9 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92'): return connection.respond(200,'TAG BATTLE v9.2 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v9 listening',flush=True)
+        print('TAG BATTLE v9.2 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
