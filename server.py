@@ -1,10 +1,10 @@
-"""TAG BATTLE v18.4: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v18.5: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random, hashlib
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='18.4'
+VERSION='18.5'
 PROTOCOL=18
 import accounts, social
 from collections import defaultdict, deque
@@ -13,6 +13,25 @@ DB_LIMIT=asyncio.Semaphore(4)
 AUTH_LIMITS={}
 SOCIAL_LIMITS={}
 PARTY_IDLE={}
+ACTIVITY185={} # authenticated heartbeat: (activity, monotonic timestamp)
+
+def activity185(uid,now):
+    phases={'queue':'matching','select':'selecting','recover':'reconnecting','lobby':'room','playing':'playing','result':'result'}
+    for r in rooms.values():
+        if not r['closed'] and any(r['accounts'].get(i)==uid for i in r['clients']):
+            return phases.get(r['phase'],'online')
+    status,seen=ACTIVITY185.get(uid,('offline',0))
+    return status if now-seen<=35 else 'offline'
+
+def annotate_activity185(data,now):
+    for f in data.get('friends',[]):
+        state=activity185(f['id'],now)
+        f['activity']=state if state!='offline' or not f.get('online') else 'online'
+        f['online']=f['activity']!='offline'
+    for f in (data.get('party') or {}).get('members',[]):
+        state=activity185(f['id'],now)
+        f['activity']=state if state!='offline' or not f.get('online') else 'online'
+        f['online']=f['activity']!='offline'
 PARTY_MOVES={} # account -> (room code, instance, expiry)
 
 async def db_call(fn,*args):
@@ -71,6 +90,10 @@ async def account_handler(ws):
             if action=='social_list':
                 uid=data.pop('_uid')
                 now=time.monotonic()
+                for i,(_,t) in list(ACTIVITY185.items()):
+                    if now-t>35: ACTIVITY185.pop(i,None)
+                reported=m.get('activity'); ACTIVITY185[uid]=(reported if reported in ('home','practice','watching','online') else 'online',now)
+                annotate_activity185(data,now)
                 for i,t in list(PARTY_IDLE.items()):
                     if now-t>30: PARTY_IDLE.pop(i,None)
                 for i,move in list(PARTY_MOVES.items()):
@@ -754,7 +777,7 @@ def state(r,slot):
     # Publish direction only for actors whose coordinates are already visible.
     motion={a['slot']:r['inputs'][a['slot']]['move'] for a in [r['b'],*runners] if a is r['b'] or not masked(a).get('hidden')}
     # Only the recipient's own input acknowledgements are needed by prediction.
-    return dict(type='state',ranked=r.get('ranked',False),canRematch=bool(r.get('mode')=='match' and not r.get('ranked') and not r.get('reserved') and len(r['clients'])>=2 and len(r['clients'])==sum(not a['bot'] for a in r['actors'].values())),mode=r.get('mode','room'),you=slot,reward=match_reward(r,slot),rewardPending=bool(r.get('reward_pending')),rewardFailed=bool(r.get('reward_failed')),map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],results=result_rows(r) if r['winner'] else None,tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},motion=motion,names=names,cd=cd,cdmax=[ability_cd(n,i) for i,n in enumerate(names)],mineCDMax=r.get('mineCDMax',5),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
+    return dict(type='state',playerNames=r['player_names'],ranked=r.get('ranked',False),canRematch=bool(r.get('mode')=='match' and not r.get('ranked') and not r.get('reserved') and len(r['clients'])>=2 and len(r['clients'])==sum(not a['bot'] for a in r['actors'].values())),mode=r.get('mode','room'),you=slot,reward=match_reward(r,slot),rewardPending=bool(r.get('reward_pending')),rewardFailed=bool(r.get('reward_failed')),map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],results=result_rows(r) if r['winner'] else None,tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},motion=motion,names=names,cd=cd,cdmax=[ability_cd(n,i) for i,n in enumerate(names)],mineCDMax=r.get('mineCDMax',5),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
 def send_state(r):
     for slot,ws in r['clients'].items(): broadcast([ws],pack(state(r,slot)))
     r['events']=[]
