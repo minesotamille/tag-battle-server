@@ -43,7 +43,7 @@ def list_state(c,uid,now):
         elif requester==uid: outgoing.append(v)
         else: incoming.append(v)
     invites=[dict(id=i,sender=s,name=n,expires=e) for i,s,n,e in c.execute('''SELECT i.id,i.sender,a.name,i.expires FROM tb_invites i JOIN tb_accounts a ON a.id=i.sender WHERE i.recipient=%s AND i.expires>%s ORDER BY i.expires DESC LIMIT 100''',(uid,now)).fetchall()]
-    return dict(friends=friends,incoming=incoming,outgoing=outgoing,invites=invites)
+    return dict(friends=friends,incoming=incoming,outgoing=outgoing,invites=invites,username=accounts.get_profile(c,uid)['name'])
 
 def request(m,room=None):
     action=m.get('action'); now=int(time.time())

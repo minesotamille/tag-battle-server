@@ -1,10 +1,10 @@
-"""TAG BATTLE v18.1: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v18.2: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random, hashlib
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='18.1'
+VERSION='18.2'
 PROTOCOL=18
 import accounts, social
 from collections import defaultdict, deque
@@ -1041,7 +1041,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v18.1 listening',flush=True)
+        print('TAG BATTLE v18.2 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
