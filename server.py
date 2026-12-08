@@ -1,4 +1,4 @@
-"""TAG BATTLE v13.6.2: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v13.6.3: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -16,7 +16,7 @@ rooms={}; MAX_ROOMS=100
 
 CHOICES=[('Ghost','Shrink','Snowball','DashThrough','DoubleJump'),('Swap','Wrap','Impact','GuardianShield'),('Speed','Mine','Recall','Anchor','OniMushroom'),('Giant','Clone','Blast','Blockade')]
 CDMAX=[5,12,5,12]
-MINE_PLACE_CD=1; MINE_ARM_CD=3; MINE_RESET_CD=5; MINE_CONTACT_CD=5; MINE_RADIUS=100
+MINE_PLACE_CD=1; MINE_ARM_CD=3; MINE_RESET_CD=5; MINE_CONTACT_CD=5; MINE_RADIUS=75
 BLUE='#37b9ff'; RED='#ff5564'
 def clamp(x,a,b): return max(a,min(b,x))
 def sign(x): return (x>0)-(x<0)
@@ -559,8 +559,8 @@ def remove_room(r,reason):
 
 async def handler(ws):
     path=ws.request.path.split('?')[0]
-    if path!='/ws1362':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.6.2'); return
+    if path!='/ws1363':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.6.3'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -664,11 +664,11 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws1362'): return connection.respond(200,'TAG BATTLE v13.6.2 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws1363'): return connection.respond(200,'TAG BATTLE v13.6.3 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v13.6.2 listening',flush=True)
+        print('TAG BATTLE v13.6.3 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
