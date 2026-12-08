@@ -1,4 +1,4 @@
-"""TAG BATTLE v12.2: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v13: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -14,19 +14,23 @@ for _rule in RULES.values():
 PLATFORMS=MAPS['classic']; TOPS=PLATFORMS; BOTTOMS=PLATFORMS; WALLS=PLATFORMS; ACTIVE_IDS=set(range(len(PLATFORMS))); ACTIVE_MAP='classic'
 rooms={}; MAX_ROOMS=100
 
-CHOICES=[('Ghost','Shrink','Snowball'),('Swap','Wrap','Impact'),('Speed','Mine','Recall'),('Giant','Clone','Blast')]
+CHOICES=[('Ghost','Shrink','Snowball','DashThrough','DoubleJump'),('Swap','Wrap','Impact','GuardianShield'),('Speed','Mine','Recall','Anchor','OniMushroom'),('Giant','Clone','Blast','Blockade')]
 CDMAX=[5,12,5,12]
 BLUE='#37b9ff'; RED='#ff5564'
 def clamp(x,a,b): return max(a,min(b,x))
 def sign(x): return (x>0)-(x<0)
 def player(x,kind):
-    return dict(x=x,y=650,kind=kind,vy=0,ground=False,size=30,slow=0,boost=0,ghost=0,wrap=0,resize=0,stun=0,knock=0,knockTime=0,tele=0,slide=0)
+    return dict(x=x,y=650,kind=kind,vy=0,ground=False,size=30,slow=0,boost=0,ghost=0,wrap=0,resize=0,stun=0,knock=0,knockTime=0,tele=0,slide=0,face=1 if x<550 else -1,dash=0,dashDir=1,airJump=0,shield=0,shieldSlow=0,mushBuff=0,hallucination=0,tagGrace=0)
 def box(a): return (a['x']-a['size']/2,a['y']-a['size'],a['x']+a['size']/2,a['y'])
 def overlap(a,b): return a[0]<b[2] and a[2]>b[0] and a[1]<b[3] and a[3]>b[1]
+BARRICADES=[]
+def barricade_rects(a):
+    return [] if a.get('wrap') else [(p['l'],p['t'],p['w'],p['h']) for p in BARRICADES]
+def solid_walls(a): return WALLS if not BARRICADES or a.get('wrap') else WALLS+barricade_rects(a)
 def embedded_in_stage(a):
-    return any(overlap(box(a),(l,t,l+w,t+h)) for l,t,w,h in WALLS)
+    return any(overlap(box(a),(l,t,l+w,t+h)) for l,t,w,h in solid_walls(a))
 def can_tag(a,b):
-    if not overlap(box(a),box(b)) or embedded_in_stage(a) or embedded_in_stage(b): return False
+    if a.get('dash',0)>0 or a.get('tagGrace',0)>0 or not overlap(box(a),box(b)) or embedded_in_stage(a) or embedded_in_stage(b): return False
     x,y=box(a),box(b)
     if any(max(x[0],y[0])<l+w and min(x[2],y[2])>l and ((a['y']-a['size']/2<t)!=(b['y']-b['size']/2<t)) for i,(l,t,w,h) in enumerate(PLATFORMS) if i in ACTIVE_IDS and i in RULES.get(ACTIVE_MAP,{}).get('oneWay',[])): return False
     e=min(a['size'],b['size'])*.035
@@ -37,19 +41,22 @@ def safe(a):
     h=a['size']/2; lo=20+h; hi=1100-lo; low=90+a['size']; high=680
     x=clamp(a['x'],lo,hi); y=clamp(a['y'],low,high)
     xs=[x,lo,hi]; ys=[y,low,high]
-    for l,t,w,k in WALLS: xs.extend((l-h,l+w+h)); ys.extend((t,t+k+a['size']))
+    for l,t,w,k in solid_walls(a): xs.extend((l-h,l+w+h)); ys.extend((t,t+k+a['size']))
     best=(float('inf'),x,y)
     for xx in xs:
         for yy in ys:
             if not (lo<=xx<=hi and low<=yy<=high): continue
-            if any(overlap((xx-h,yy-a['size'],xx+h,yy),(l,t,l+w,t+k)) for l,t,w,k in WALLS): continue
+            if any(overlap((xx-h,yy-a['size'],xx+h,yy),(l,t,l+w,t+k)) for l,t,w,k in solid_walls(a)): continue
             score=(xx-x)**2+(yy-y)**2
             if score<best[0]: best=(score,xx,yy)
     a['x'],a['y']=best[1:]; a['ground']=a['vy']>=0 and any(abs(t-a['y'])<.01 and a['x']+h>l and a['x']-h<l+w for l,t,w,k in TOPS)
     if a['ground'] or a['y']!=y: a['vy']=0
 
 def physics(a, direction, jump):
-    for k in ('slow','boost','ghost','wrap','resize','stun'): a[k]=max(0,a[k]-DT)
+    was_shield=a.get('shield',0)
+    for k in ('slow','boost','ghost','wrap','resize','stun','shield','shieldSlow','mushBuff','hallucination','tagGrace'): a[k]=max(0,a.get(k,0)-DT)
+    if was_shield>0 and a['shield']<=1e-8: a['shield']=0; a['shieldSlow']=2
+    if direction: a['face']=sign(direction)
     if not a['resize'] and a['size']!=30:
         a['size']=30
         if embedded_in_stage(a): safe(a); a['tele']+=1
@@ -58,15 +65,20 @@ def physics(a, direction, jump):
         t=min(DT,a['knockTime']); travel=a['knock']*t; a['knockTime']=max(0,a['knockTime']-t)
         if not a['knockTime']: a['knock']=0
     if not a['stun']:
-        speed=300*(1.65 if a['boost'] else 1)*(.25 if a['slow'] else 1)
-        if support(a) in RULES.get(ACTIVE_MAP,{}).get('ice',[]):
+        speed=300*(1.65 if a['boost'] else 1)*(.25 if a['slow'] else 1)*(.5 if a['shieldSlow'] else 1)
+        if not a['mushBuff'] and support(a) in RULES.get(ACTIVE_MAP,{}).get('ice',[]):
             a['slide']=clamp(a.get('slide',0)+direction*speed*7*DT if direction else a.get('slide',0)*math.exp(-2.6*DT),-speed*1.08,speed*1.08)
             if abs(a['slide'])<4: a['slide']=0
             travel+=a['slide']*DT
         else: a['slide']=0; travel+=direction*speed*DT
-        if jump and a['ground'] and not a['slow']: a['vy']=-650; a['ground']=False
+        if jump and not a['slow'] and (a['ground'] or a.get('airJump')):
+            if not a['ground']: a['airJump']=0
+            a['vy']=-650*(3 if a['mushBuff'] else 1); a['ground']=False
+    if a.get('dash',0)>0:
+        travel=a.get('dashDir',1)*1000*min(DT,a['dash']); a['dash']=max(0,a['dash']-DT)
+        if a['dash']<1e-8: a['dash']=0; a['tagGrace']=max(a['tagGrace'],DT)
     a['x']+=travel
-    for l,t,w,k in WALLS:
+    for l,t,w,k in solid_walls(a):
         if travel and a['x']+h>l and a['x']-h<l+w and a['y']-a['size']<t+k and a['y']>t:
             if travel>0 and oldx+h<=l+1: a['x']=l-h; a['knock']=a['knockTime']=a['slide']=0
             elif travel<0 and oldx-h>=l+w-1: a['x']=l+w+h; a['knock']=a['knockTime']=a['slide']=0
@@ -76,7 +88,7 @@ def physics(a, direction, jump):
     if (a['x']==margin and a['slide']<0) or (a['x']==1100-margin and a['slide']>0): a['slide']=0
     if (a['x']==margin and a['knock']<0) or (a['x']==1100-margin and a['knock']>0): a['knock']=a['knockTime']=a['slide']=0
     old=a['y']; a['vy']=min(900,a['vy']+1350*DT); a['y']+=a['vy']*DT; a['ground']=False
-    for l,t,w,k in (TOPS if a['vy']>=0 else BOTTOMS):
+    for l,t,w,k in ((TOPS if a['vy']>=0 else BOTTOMS) if not BARRICADES or a['wrap'] else (sorted(TOPS+barricade_rects(a),key=lambda p:p[1]) if a['vy']>=0 else sorted(BOTTOMS+barricade_rects(a),key=lambda p:p[1]+p[3],reverse=True))):
         if not (a['x']+h>l and a['x']-h<l+w): continue
         if a['vy']>=0 and old<=t<=a['y']: a['y']=t; a['vy']=0; a['ground']=True; break
         if a['vy']<0 and a['y']-a['size']<=t+k<=old-a['size']: a['y']=t+k+a['size']; a['vy']=0; break
@@ -99,7 +111,8 @@ def make_hops(graph):
 MAP_HOPS={k:make_hops(g) for k,g in MAP_GRAPHS.items()}
 GRAPH=MAP_GRAPHS['classic']; HOPS=MAP_HOPS['classic']
 def set_map(key,tick=0,actors=()):
-    global PLATFORMS,TOPS,BOTTOMS,WALLS,ACTIVE_IDS,ACTIVE_MAP,GRAPH,HOPS
+    global PLATFORMS,TOPS,BOTTOMS,WALLS,ACTIVE_IDS,ACTIVE_MAP,GRAPH,HOPS,BARRICADES
+    BARRICADES=[]
     rule=RULES.get(key,{})
     def geometry(k):
         result=[]; active=set()
@@ -146,7 +159,7 @@ def clone_control(r):
     fr=support(a); goal=target_support(target); nav=ai.get('nav')
     def move(x):
         dx=x-a['x']
-        if support(a) in RULES.get(ACTIVE_MAP,{}).get('ice',[]):
+        if not a['mushBuff'] and support(a) in RULES.get(ACTIVE_MAP,{}).get('ice',[]):
             v=a.get('slide',0)
             return 0 if abs(dx)<6 and abs(v)<40 else sign(dx-v*.12)
         return sign(dx) if abs(dx)>2.501 else 0
@@ -184,13 +197,15 @@ def bot_control(r,slot):
             if distance(center(a),center(target))<55: target=dict(target,x=180 if a['x']>550 else 920,y=680,ground=False,ghost=0); ai['last']=target; ai['nav']=None
         d=distance(center(a),center(target)); names=r['ability_names'][slot]
         if visible and (tick+ai.get('skill_phase',0))%[45,24,12,6][level]==0:
-            if (names[2]=='Speed' and d>65) or (names[2]=='Mine' and d<240) or (names[2]=='Recall' and d<250): activate(r,slot,2)
-            if names[3]=='Clone' or (names[3]=='Giant' and d<150) or (names[3]=='Blast' and d<180): activate(r,slot,3)
+            if names[2]=='Anchor': a['face']=sign(target['x']-a['x']) or a['face']
+            if (names[2]=='Speed' and d>65) or (names[2]=='Mine' and d<240) or (names[2]=='Recall' and d<250) or (names[2]=='Anchor' and d<350 and abs(a['y']-target['y'])<45) or names[2]=='OniMushroom': activate(r,slot,2)
+            if names[3]=='Clone' or (names[3]=='Giant' and d<150) or (names[3]=='Blast' and d<180) or (names[3]=='Blockade' and d<180): activate(r,slot,3)
     else:
         d=distance(center(a),center(b)); names=r['ability_names'][slot]
         if (tick+ai.get('skill_phase',0))%[45,24,12,6][level]==0:
+            if names[0]=='DashThrough': a['face']=sign(a['x']-b['x']) or a['face']
             if d<230 and (names[0]!='Snowball' or abs(a['y']-b['y'])<45): activate(r,slot,0)
-            if (names[1]=='Impact' and d<230) or (names[1]=='Swap' and d<140 and b['ground'] and not a['ground']) or (names[1]=='Wrap' and d<250 and min(a['x'],1100-a['x'])<140): activate(r,slot,1)
+            if (names[1]=='Impact' and d<230) or (names[1]=='Swap' and d<140 and b['ground'] and not a['ground']) or (names[1]=='Wrap' and d<250 and min(a['x'],1100-a['x'])<140) or (names[1]=='GuardianShield' and d<95): activate(r,slot,1)
         fr=support(a)
         # Replan on a platform; preserve the selected escape route while airborne.
         goal=ai.get('escape')
@@ -211,10 +226,79 @@ def bot_control(r,slot):
     # The existing graph navigator was written for a clone; the same physics apply to CPU players.
     move,jump=clone_control(dict(clone=a,a=target,cloneAI=ai))
     if level<2 and a['ground'] and not jump and not ai.get('nav') and tick%60 < (12 if level==0 else 4): return 0,False
-    return move,jump
+    return move,jump or bool(a.get('airJump') and not a['ground'] and -80<a['vy']<120)
 
 def event(r,name): r['events'].append(name)
 def fx(r,x,y,radius,color): r['fx'].append(dict(x=x,y=y,r=radius,t=.5,color=color))
+def new_ability(r,n,a,b):
+    q=a if n in ('DashThrough','DoubleJump','GuardianShield') else b
+    if n=='DashThrough': q['dash']=.15; q['dashDir']=q.get('face') or 1; q['knock']=q['knockTime']=q['slide']=0
+    elif n=='DoubleJump': q['airJump']=1
+    elif n=='GuardianShield': q['shield']=3; q['shieldSlow']=0
+    elif n=='Anchor':
+        d=q.get('face') or 1; y=q['y']-q['size']/2; h=q['size']/2; start=q['x']; hit=351; end=start+d*350
+        boundary=1080 if d>0 else 20; edge=(boundary-start)*d
+        if edge<=350: hit=edge; end=boundary-d*h
+        for l,t,w,k in solid_walls(q):
+            if not t<y<t+k: continue
+            edge=l if d>0 else l+w; gap=(edge-start)*d
+            if 0<=gap<hit and gap<=350: hit=gap; end=edge-d*h
+        for target in alive(r):
+            if target['ghost']: continue
+            l,t,rr,bb=box(target)
+            if not t<=y<=bb: continue
+            gap=((l if d>0 else rr)-start)*d
+            if 0<=gap<hit and gap<=350: hit=gap; end=target['x']
+        if hit<=350:
+            old=q['x']
+            while abs(end-q['x'])>1:
+                nxt=q['x']+sign(end-q['x'])*min(5,abs(end-q['x']))
+                if embedded_in_stage(dict(q,x=nxt)): break
+                q['x']=nxt
+            q['x']=clamp(q['x'],20+h,1080-h); q['slide']=q['knock']=q['knockTime']=0; q['ground']=False; q['tele']+=1
+            fx(r,(old+q['x'])/2,y,max(30,abs(q['x']-old)/2),RED)
+    elif n=='Blockade':
+        for d in (q.get('face') or 1,-(q.get('face') or 1)):
+            x=q['x']+d*(q['size']/2+24); t=max(90,q['y']-150); wall=dict(l=x-9,r=x+9,t=t,b=q['y'],w=18,h=q['y']-t,time=5)
+            if wall['l']<20 or wall['r']>1080 or wall['h']<20: continue
+            if any(overlap(box(v),(wall['l'],wall['t'],wall['r'],wall['b'])) for v in [*alive(r),b,r.get('clone')] if v): continue
+            r['blockades'].append(wall); break
+    elif n=='OniMushroom':
+        options=[]
+        for i in sorted(ACTIVE_IDS):
+            if i in RULES.get(ACTIVE_MAP,{}).get('blink',{}): continue
+            l,t,w,h=PLATFORMS[i]
+            if w<40: continue
+            for f in (.25,.5,.75):
+                x=l+w*f; rect=(x-12,t-24,x+12,t)
+                if any(overlap(rect,(ll,tt,ll+ww,tt+hh)) for ll,tt,ww,hh in solid_walls({})): continue
+                if any(math.hypot(v['x']-x,v['y']-t)<65 for v in [*alive(r),b]): continue
+                options.append(dict(x=x,y=t,support=i,time=10))
+        if options: r['mushroom']=secrets.choice(options)
+    else: return False
+    return True
+
+def shield_contact(r,a,b):
+    if not a.get('shield') or not can_tag(a,b): return False
+    d=sign(a['x']-b['x']) or 1; a['shield']=0; a['tagGrace']=.65
+    for q,dir in ((a,d),(b,-d)):
+        q['knock']=dir*500; q['knockTime']=.4; q['vy']=-260; q['ground']=False
+    fx(r,*center(a),65,BLUE); event(r,'shieldHit'); return True
+
+def new_effects(r):
+    for p in r['blockades']: p['time']-=DT
+    r['blockades'][:]=[p for p in r['blockades'] if p['time']>1e-8]
+    m=r.get('mushroom')
+    if not m: return
+    m['time']-=DT
+    if m['support'] in ACTIVE_IDS: m['y']=PLATFORMS[m['support']][1]
+    hit=next((a for a in [*alive(r),r['b']] if overlap(box(a),(m['x']-12,m['y']-24,m['x']+12,m['y']))),None)
+    if m['time']<=1e-8: r['mushroom']=None
+    elif hit:
+        if hit['kind']=='oni': hit['mushBuff']=5; hit['slide']=0
+        else: hit['hallucination']=5
+        r['mushroom']=None; event(r,'mushroomHit')
+
 def activate_base(r,i):
     a,b=r['a'],r['b']; n=r['names'][i]
     if r['cd'][i]>1e-8: return False
@@ -223,6 +307,7 @@ def activate_base(r,i):
         if len(r['mines'])>=3 or not b['ground'] or any(overlap(rect,m['rect']) for m in r['mines']): return False
         r['mines'].append(dict(rect=rect,t=0,support=support(b))); event(r,n); return True
     r['cd'][i]=CDMAX[i]; event(r,n)
+    if new_ability(r,n,a,b): return True
     if n=='Ghost': a['ghost']=3
     elif n=='Shrink': a['size']=15; a['resize']=3
     elif n=='Snowball':
@@ -305,8 +390,9 @@ def update_effects(r):
             target=min(visible,key=lambda a:distance(center(a),center(r['clone']))) if visible else next((a for a in runners if a['slot']==r['cloneAI'].get('target')),runners[0])
             if r['cloneAI'].get('target')!=target['slot']: r['cloneAI']={'target':target['slot']}
             r['a']=target; physics(r['clone'],*clone_control(r))
+    new_effects(r)
     for a in runners:
-        if can_tag(a,b):
+        if can_tag(a,b) and not shield_contact(r,a,b):
             a['caught']=True; a['ghost']=0; event(r,'tag'); fx(r,*center(a),48,RED)
         elif r['clone'] and can_tag(a,r['clone']):
             a['stun']=max(a['stun'],1.5); r['clone']=None; r['cloneTime']=0; fx(r,*center(a),45,RED); event(r,'cloneHit')
@@ -325,7 +411,7 @@ def state(r,slot):
     runner_slot=primary['slot']; names=r['ability_names'][runner_slot][:2]+r['ability_names'][oni][2:]; cd=r['cooldowns'][runner_slot][:2]+r['cooldowns'][oni][2:]
     inp=r['inputs'][slot]
     # Only the recipient's own input acknowledgements are needed by prediction.
-    return dict(type='state',map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},names=names,cd=cd,cdmax=CDMAX,shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],events=r['events'])
+    return dict(type='state',map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},names=names,cd=cd,cdmax=CDMAX,shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
 def send_state(r):
     for slot,ws in r['clients'].items(): broadcast([ws],pack(state(r,slot)))
     r['events']=[]
@@ -345,7 +431,7 @@ def begin(r,rematch=False):
         selection=r.get('map','classic'); r['active_map']=secrets.choice(tuple(MAPS)) if selection=='random' else selection
         if r['random']: assign_roles(r,secrets.choice(slots(r)))
         for i in slots(r):
-            if i not in r['clients']: r['loadouts'][i]=[secrets.randbelow(3) for _ in range(4)]
+            if i not in r['clients']: r['loadouts'][i]=[secrets.randbelow(len(group)) for group in CHOICES]
     set_map(r['active_map'])
     oni=next(i for i in slots(r) if r['roles'][i]=='oni'); runners=[i for i in slots(r) if i!=oni]
     # Give each match a new formation while keeping initial enemies apart.
@@ -358,7 +444,7 @@ def begin(r,rematch=False):
     for a in actors.values(): a['y']=680; safe(a)
     for i,a in actors.items(): a['bot']=i not in r['clients']
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
-    r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0)
+    r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None)
     for slot,ws in r['clients'].items(): broadcast([ws],pack(dict(type='start',code=r['code'],role=r['roles'][slot],state=state(r,slot))))
 def remove_room(r,reason):
     rooms.pop(r['code'],None); r['closed']=True
@@ -366,8 +452,8 @@ def remove_room(r,reason):
 
 async def handler(ws):
     path=ws.request.path.split('?')[0]
-    if path!='/ws122':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v12.2'); return
+    if path!='/ws13':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -410,7 +496,7 @@ async def handler(ws):
                     elif action=='map' and isinstance(m.get('map'),str) and m['map'] in (*MAPS,'random') and room.get('map')!=m['map']:
                         room['map']=m['map']; changed=True
                     if changed: lobby(room)
-                elif typ=='loadout' and type(m.get('index')) is int and 0<=m['index']<4 and type(m.get('value')) is int and 0<=m['value']<3:
+                elif typ=='loadout' and type(m.get('index')) is int and 0<=m['index']<4 and type(m.get('value')) is int and 0<=m['value']<len(CHOICES[m['index']]):
                     i=m['index']; room['loadouts'][slot][i]=m['value']; lobby(room)
                 elif typ=='ready' and not leader and len(room['clients'])>=2 and m.get('revision')==room['revision']:
                     (room['ready'].add if m.get('ready') is True else room['ready'].discard)(slot); room['updated']=now; publish(room)
@@ -436,6 +522,7 @@ async def handler(ws):
                 lobby(room,'opponent_left')
 
 async def tick_loop():
+    global BARRICADES
     next_tick=time.monotonic()
     while True:
         now=time.monotonic()
@@ -445,6 +532,7 @@ async def tick_loop():
                 continue
             if now<r['start']: continue
             set_map(r['active_map'],r['ticks']+1,(*alive(r),r['b'],r.get('clone')))
+            BARRICADES=r['blockades']
             for slot,a in r['actors'].items():
                 r['cooldowns'][slot]=[max(0,c-DT) for c in r['cooldowns'][slot]]
                 if a.get('caught'): continue
@@ -452,6 +540,7 @@ async def tick_loop():
                 if a.get('bot'):
                     inp['move'],inp['jump']=bot_control(r,slot)
                 elif now-inp['last']>.4: inp['move']=0; inp['jump']=inp['skill']=inp['ult']=False
+                if inp['move']: a['face']=inp['move']
                 if inp['skill']: activate(r,slot,base)
                 if inp['ult']: activate(r,slot,base+1)
                 inp['skill']=inp['ult']=False
@@ -465,11 +554,11 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws122'): return connection.respond(200,'TAG BATTLE v12.2 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws13'): return connection.respond(200,'TAG BATTLE v13 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v12.2 listening',flush=True)
+        print('TAG BATTLE v13 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
