@@ -4,14 +4,16 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='15.0'
-PROTOCOL=15
+VERSION='16.0'
+PROTOCOL=16
 SKIN_IDS={r:{'skin_'+r+'_'+i for i in ids} for r,ids in {'runner':('border','racing','twilight','galaxy'),'oni':('border','racing','sunset','nova')}.items()}
 def clean_skins(value):
     value=value if isinstance(value,dict) else {}
     return {r: value.get(r) if isinstance(value.get(r),str) and value[r] in SKIN_IDS[r] else ('oni' if r=='oni' else 'nige') for r in SKIN_IDS}
 
 RECONNECT_SECONDS=60
+MATCH_WAIT=30
+MATCH_SELECT=15
 def player_name(value,slot):
     if not isinstance(value,str): value=''
     value=''.join(c for c in value if not (ord(c)<32 or 127<=ord(c)<=159 or 0x202a<=ord(c)<=0x202e or 0x2066<=ord(c)<=0x2069 or 0xd800<=ord(c)<=0xdfff)).strip()[:16]
@@ -628,6 +630,11 @@ def result_rows(r):
         rows.append(dict(slot=i,role=a['kind'],skin=a.get('skin','oni' if a['kind']=='oni' else 'nige'),bot=a.get('bot',False),name=('CPU '+str(i+1) if a.get('bot') else r.get('player_names',{}).get(i,player_name('',i))),skill=v['skill'],ult=v['ult'],caughtAt=v['caughtAt'],survival=duration,escaped=escaped,rank=rank,points=points,caught=caught if not runner else None))
     return rows
 
+def match_reward(r,slot):
+    if r.get('mode')!='match' or not r.get('winner') or slot not in r['clients']: return None
+    row=next((v for v in result_rows(r) if v['slot']==slot and not v['bot']),None)
+    return dict(id=r['match_id'],coins=row['points']) if row else None
+
 def state(r,slot):
     role=r['roles'][slot]; self_actor=r['actors'][slot]; oni=r['oni_slot']; runners=[a for a in r['actors'].values() if a['kind']=='runner']
     def masked(a):
@@ -639,7 +646,7 @@ def state(r,slot):
     # Publish direction only for actors whose coordinates are already visible.
     motion={a['slot']:r['inputs'][a['slot']]['move'] for a in [r['b'],*runners] if a is r['b'] or not masked(a).get('hidden')}
     # Only the recipient's own input acknowledgements are needed by prediction.
-    return dict(type='state',map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],results=result_rows(r) if r['winner'] else None,tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},motion=motion,names=names,cd=cd,cdmax=[ability_cd(n,i) for i,n in enumerate(names)],mineCDMax=r.get('mineCDMax',5),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
+    return dict(type='state',mode=r.get('mode','room'),you=slot,reward=match_reward(r,slot),map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],results=result_rows(r) if r['winner'] else None,tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},motion=motion,names=names,cd=cd,cdmax=[ability_cd(n,i) for i,n in enumerate(names)],mineCDMax=r.get('mineCDMax',5),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
 def send_state(r):
     for slot,ws in r['clients'].items(): broadcast([ws],pack(state(r,slot)))
     r['events']=[]
@@ -647,6 +654,42 @@ def new_input(): return dict(move=0,jump=False,skill=False,ult=False,last=time.m
 def slots(r):
     ids=sorted(set(r['clients'])|set(r.get('reserved',{}))); return sorted(ids+[i for i in range(4) if i not in ids][:r['capacity']-len(ids)])
 def assign_roles(r,oni): r['roles']=['oni' if i==oni else 'runner' for i in range(4)]
+def create_room(ws,m,now,mode='room'):
+    code=f'{secrets.randbelow(1000000):06d}'
+    while code in rooms: code=f'{secrets.randbelow(1000000):06d}'
+    r=dict(code=code,mode=mode,clients={0:ws},player_names={0:player_name(m.get('name'),0)},player_skins={0:clean_skins(m.get('skins'))},reserved={},tokens={},leader=0,roles=['oni','runner','runner','runner'],capacity=4 if mode=='match' else 2,difficulty=1,random=False,limit=60,map='random' if mode=='match' else 'classic',updated=now,phase='queue' if mode=='match' else 'lobby',deadline=now+MATCH_WAIT,closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
+    rooms[code]=r
+    return r
+
+def match_publish(r,notice=''):
+    now=time.monotonic()
+    for slot,ws in r['clients'].items():
+        phase=r['phase']
+        payload=dict(type='match_status',code=r['code'],phase=phase,you=slot,players=sorted(r['clients']),reserved=sorted(r['reserved']),playerNames=r['player_names'],seconds=max(0,r.get('deadline',now)-now),notice=notice)
+        if phase=='select':
+            payload.update(roles=r['roles'],map=r['active_map'],slots=slots(r),loadout=r['loadouts'][slot],playerSkins=r['player_skins'])
+        broadcast([ws],pack(payload))
+
+def match_queue(r,notice=''):
+    r.update(phase='queue',updated=time.monotonic(),deadline=time.monotonic()+MATCH_WAIT,ready=set(),votes=set(),winner=None)
+    if len(r['clients'])==4 and not r['reserved']: match_select(r)
+    else: match_publish(r,notice)
+
+def match_select(r):
+    # All four seats, including CPUs, have equal probability of being Oni.
+    assign_roles(r,secrets.choice(slots(r)))
+    r['active_map']=secrets.choice(tuple(MAPS))
+    r['loadouts']=[[secrets.randbelow(len(g)) for g in CHOICES] for _ in range(4)]
+    r.update(phase='select',updated=time.monotonic(),deadline=time.monotonic()+MATCH_SELECT)
+    match_publish(r)
+
+def match_recover(r,notice):
+    if r['reserved']:
+        r.update(phase='recover',updated=time.monotonic(),deadline=max(r['reserved'].values()),winner=None)
+        match_publish(r,notice)
+    else:
+        match_queue(r,notice)
+
 def lobby(r,notice=''):
     if not any(r['roles'][i]=='oni' for i in slots(r)): assign_roles(r,r['leader'])
     r.update(phase='lobby',ready=set(),votes=set(),updated=time.monotonic(),revision=r['revision']+1)
@@ -655,7 +698,9 @@ def publish(r,notice=''):
     for slot,ws in r['clients'].items():
         broadcast([ws],pack(dict(type='lobby',code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),playerNames=r.get('player_names',{}),playerSkins=r.get('player_skins',{}),reserved=list(r.get('reserved',{})),slots=slots(r),difficulty=r['difficulty'],roles=r['roles'],random=r['random'],limit=r['limit'],map=r.get('map','classic'),capacity=r['capacity'],ready=slot in r['ready'],readyPlayers=list(r['ready']),allReady=not r.get('reserved') and all(i in r['ready'] for i in r['clients'] if i!=r['leader']),revision=r['revision'],notice=notice,loadout=r['loadouts'][slot])))
 def begin(r,rematch=False):
-    if not rematch:
+    if r.get('mode')=='match':
+        r['match_id']=secrets.token_hex(16)
+    elif not rematch:
         selection=r.get('map','classic'); r['active_map']=secrets.choice(tuple(MAPS)) if selection=='random' else selection
         if r['random']: assign_roles(r,secrets.choice(slots(r)))
         for i in slots(r):
@@ -676,11 +721,11 @@ def begin(r,rematch=False):
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
     r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],mineCDMax=5,fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None,anchorTarget=None)
     r['stats']={i:dict(skill=0,ult=0,distance=0,caughtAt=None,nearTicks=0) for i in actors}
-    for slot,ws in r['clients'].items(): broadcast([ws],pack(dict(type='start',code=r['code'],role=r['roles'][slot],state=state(r,slot))))
+    for slot,ws in r['clients'].items(): broadcast([ws],pack(dict(type='start',code=r['code'],role=r['roles'][slot],mode=r.get('mode','room'),state=state(r,slot))))
 # Connection lifecycle. A dropped match returns to the same lobby, not to a new room.
 async def issue_session(r,slot,ws):
     token=r.setdefault('tokens',{}).setdefault(slot,secrets.token_urlsafe(32))
-    await send(ws,dict(type='session',code=r['code'],token=token,seconds=RECONNECT_SECONDS))
+    await send(ws,dict(type='session',code=r['code'],token=token,mode=r.get('mode','room'),seconds=RECONNECT_SECONDS))
 
 def detach(r,slot,ws,voluntary=False):
     if r['closed'] or r['clients'].get(slot) is not ws: return
@@ -693,7 +738,10 @@ def detach(r,slot,ws,voluntary=False):
         remove_room(r,'empty'); return
     if r['leader'] not in r['clients'] and r['leader'] not in r['reserved']:
         r['leader']=next(iter(r['clients'] or r['reserved']))
-    lobby(r,'opponent_left' if voluntary else 'reconnecting')
+    if r.get('mode')=='match':
+        if r['phase']=='result': return
+        match_recover(r,'opponent_left' if voluntary else 'reconnecting')
+    else: lobby(r,'opponent_left' if voluntary else 'reconnecting')
 
 def expire_reservations(r,now):
     expired=[i for i,t in r.get('reserved',{}).items() if t<=now]
@@ -704,7 +752,9 @@ def expire_reservations(r,now):
         remove_room(r,'empty'); return
     if r['leader'] not in r['clients'] and r['leader'] not in r['reserved']:
         r['leader']=next(iter(r['clients'] or r['reserved']))
-    lobby(r,'reservation_expired')
+    if r.get('mode')=='match':
+        if r['phase']!='result': match_recover(r,'reservation_expired')
+    else: lobby(r,'reservation_expired')
 
 def remove_room(r,reason):
     rooms.pop(r['code'],None); r['closed']=True
@@ -731,7 +781,7 @@ async def handler(ws):
             typ=m.get('type')
             if typ=='ping':
                 await send(ws,dict(type='pong',id=m.get('id'))); continue
-            if typ in ('create','join','resume'):
+            if typ in ('create','join','resume','match'):
                 if m.get('protocol')!=PROTOCOL or m.get('version')!=VERSION:
                     await send(ws,dict(type='error',reason='version',version=VERSION)); await ws.close(1008,'Version mismatch'); break
                 compatible=True
@@ -745,21 +795,40 @@ async def handler(ws):
                 room=target; slot=seat
                 old=room['clients'].get(slot); room['clients'][slot]=ws; room['reserved'].pop(slot,None)
                 if old and old is not ws: asyncio.create_task(old.close(4000,'Session resumed'))
-                await issue_session(room,slot,ws); lobby(room,'resumed'); continue
+                await issue_session(room,slot,ws)
+                if room.get('mode')=='match':
+                    if room['phase']=='result':
+                        await send(ws,dict(type='start',code=room['code'],mode='match',role=room['roles'][slot],state=state(room,slot)))
+                    else: match_recover(room,'resumed')
+                else: lobby(room,'resumed')
+                continue
+            if typ=='match' and room is None:
+                target=next((r for r in rooms.values() if r.get('mode')=='match' and r['phase']=='queue' and not r['reserved'] and len(r['clients'])<4 and now<r['deadline']),None)
+                if target is None:
+                    if len(rooms)>=MAX_ROOMS: await send(ws,dict(type='error',reason='busy')); continue
+                    room=create_room(ws,m,now,'match'); slot=0
+                else:
+                    room=target; slot=next(i for i in range(4) if i not in room['clients']); room['clients'][slot]=ws; room['player_names'][slot]=player_name(m.get('name'),slot); room['player_skins'][slot]=clean_skins(m.get('skins'))
+                await issue_session(room,slot,ws)
+                if len(room['clients'])==4: match_select(room)
+                else: match_publish(room)
+                continue
             if typ=='create' and room is None:
                 if len(rooms)>=MAX_ROOMS: await send(ws,dict(type='error',reason='busy')); continue
-                code=f'{secrets.randbelow(1000000):06d}'
-                while code in rooms: code=f'{secrets.randbelow(1000000):06d}'
-                slot=0; room=dict(code=code,clients={0:ws},player_names={0:player_name(m.get('name'),0)},player_skins={0:clean_skins(m.get('skins'))},reserved={},tokens={},leader=0,roles=['oni','runner','runner','runner'],capacity=2,difficulty=1,random=False,limit=60,map='classic',updated=now,phase='lobby',closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
-                rooms[code]=room; await issue_session(room,slot,ws); publish(room); continue
+                slot=0; room=create_room(ws,m,now); await issue_session(room,slot,ws); publish(room); continue
             if typ=='join' and room is None:
                 code=m.get('code'); target=rooms.get(code) if isinstance(code,str) else None
-                if not target or target['closed'] or target['phase']!='lobby' or len(target['clients'])+len(target['reserved'])>=target['capacity']:
+                if not target or target.get('mode')=='match' or target['closed'] or target['phase']!='lobby' or len(target['clients'])+len(target['reserved'])>=target['capacity']:
                     await send(ws,dict(type='error',reason='not_found')); continue
                 room=target; slot=next(i for i in range(4) if i not in room['clients'] and i not in room['reserved']); room['clients'][slot]=ws; room.setdefault('player_names',{})[slot]=player_name(m.get('name'),slot); room.setdefault('player_skins',{})[slot]=clean_skins(m.get('skins')); room['loadouts'][slot]=[0,0,0,0]; await issue_session(room,slot,ws); lobby(room); continue
             if not room or room['closed'] or room['clients'].get(slot) is not ws: continue
             if typ=='leave': voluntary=True; break
             phase=room['phase']; leader=slot==room['leader']
+            if room.get('mode')=='match' and phase!='playing':
+                if phase=='select' and now<room['deadline'] and typ=='loadout' and type(m.get('index')) is int and m['index'] in ((0,1) if room['roles'][slot]=='runner' else (2,3)) and type(m.get('value')) is int and 0<=m['value']<len(CHOICES[m['index']]):
+                    room['loadouts'][slot][m['index']]=m['value']; match_publish(room)
+                # Match rooms never accept host configuration, ordinary start or rematch votes.
+                continue
             if phase=='lobby':
                 if typ=='config' and leader:
                     action=m.get('action'); changed=False
@@ -806,6 +875,12 @@ async def tick_loop():
         for r in list(rooms.values()):
             expire_reservations(r,now)
             if r['closed']: continue
+            if r.get('mode')=='match' and r['phase'] in ('queue','select','recover'):
+                if not r['reserved'] and r['clients'] and (r['phase']=='recover' or now>=r['deadline']):
+                    if r['phase']=='queue': match_select(r)
+                    elif r['phase']=='select': begin(r)
+                    else: match_queue(r)
+                continue
             if r['phase']!='playing':
                 if now-r['updated']>600: remove_room(r,'expired')
                 continue
