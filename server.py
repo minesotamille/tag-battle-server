@@ -1,4 +1,4 @@
-"""TAG BATTLE v13.6: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v13.6.2: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -375,17 +375,19 @@ def new_effects(r):
         else: hit['hallucination']=5
         r['mushroom']=None; event(r,'mushroomHit')
 
+def explode_mine(r,m,runners):
+    l,t,rr,bb=m['rect']; x=(l+rr)/2; y=(t+bb)/2
+    for q in runners:
+        if point_rect_dist(x,y,box(q))<=MINE_RADIUS:
+            q['slow']=max(q.get('slow',0),2); q['dash']=0
+    r['fx'].append(dict(kind='mineBlast',x=x,y=y,r=MINE_RADIUS,t=.5,color=RED,ringOnly=True))
+
 def activate_base(r,i):
     a,b=r['a'],r['b']; n=r['names'][i]
     if r['cd'][i]>1e-8: return False
     if n=='Mine':
         if len(r['mines'])==3:
-            for m in r['mines']:
-                l,t,rr,bb=m['rect']; x=(l+rr)/2; y=(t+bb)/2
-                for q in alive(r):
-                    if point_rect_dist(x,y,box(q))<=MINE_RADIUS:
-                        q['slow']=max(q.get('slow',0),2); q['dash']=0
-                r['fx'].append(dict(kind='mineBlast',x=x,y=y,r=MINE_RADIUS,t=.5,color=RED,ringOnly=True))
+            for m in r['mines']: explode_mine(r,m,alive(r))
             r['mines']=[]; r['mineCDMax']=MINE_RESET_CD; r['cd'][i]=MINE_RESET_CD; event(r,'mineDetonate'); return True
         rect=(b['x']-18,b['y']-10,b['x']+18,b['y'])
         if not b['ground'] or any(overlap(rect,m['rect']) for m in r['mines']): return False
@@ -477,7 +479,7 @@ def update_effects(r):
         m['t']+=DT
         hit=next((a for a in runners if overlap(box(a),m['rect'])),None)
         if hit:
-            hit['slow']=max(hit.get('slow',0),2); hit['dash']=0
+            explode_mine(r,m,runners)
             slot=r['oni_slot']
             r['mineCDMax']=MINE_CONTACT_CD
             r['cooldowns'][slot][2]=max(r['cooldowns'][slot][2],MINE_CONTACT_CD)
@@ -557,8 +559,8 @@ def remove_room(r,reason):
 
 async def handler(ws):
     path=ws.request.path.split('?')[0]
-    if path!='/ws136':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.6'); return
+    if path!='/ws1362':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.6.2'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -662,11 +664,11 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws136'): return connection.respond(200,'TAG BATTLE v13.6 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws1362'): return connection.respond(200,'TAG BATTLE v13.6.2 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v13.6 listening',flush=True)
+        print('TAG BATTLE v13.6.2 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
