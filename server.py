@@ -1,4 +1,4 @@
-"""TAG BATTLE v13.4: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v13.5: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -16,6 +16,7 @@ rooms={}; MAX_ROOMS=100
 
 CHOICES=[('Ghost','Shrink','Snowball','DashThrough','DoubleJump'),('Swap','Wrap','Impact','GuardianShield'),('Speed','Mine','Recall','Anchor','OniMushroom'),('Giant','Clone','Blast','Blockade')]
 CDMAX=[5,12,5,12]
+MINE_PLACE_CD=1; MINE_ARM_CD=3; MINE_RESET_CD=5; MINE_RADIUS=50
 BLUE='#37b9ff'; RED='#ff5564'
 def clamp(x,a,b): return max(a,min(b,x))
 def sign(x): return (x>0)-(x<0)
@@ -235,7 +236,7 @@ def bot_control(r,slot):
         d=distance(center(a),center(target)); names=r['ability_names'][slot]
         if visible and (tick+ai.get('skill_phase',0))%[45,24,12,6][level]==0:
             if names[2]=='Anchor': a['face']=sign(target['x']-a['x']) or a['face']
-            if (names[2]=='Speed' and d>65) or (names[2]=='Mine' and d<240) or (names[2]=='Recall' and d<250) or (names[2]=='Anchor' and d<350 and abs(a['y']-target['y'])<45) or names[2]=='OniMushroom': activate(r,slot,2)
+            if (names[2]=='Speed' and d>65) or (names[2]=='Mine' and (any(point_rect_dist((m['rect'][0]+m['rect'][2])/2,(m['rect'][1]+m['rect'][3])/2,box(q))<=50 for m in r['mines'] for q in alive(r)) if len(r['mines'])==3 else d<240)) or (names[2]=='Recall' and d<250) or (names[2]=='Anchor' and d<350 and abs(a['y']-target['y'])<45) or names[2]=='OniMushroom': activate(r,slot,2)
             if names[3]=='Clone' or (names[3]=='Giant' and d<150) or (names[3]=='Blast' and d<180) or (names[3]=='Blockade' and d<180): activate(r,slot,3)
     else:
         d=distance(center(a),center(b)); names=r['ability_names'][slot]
@@ -378,9 +379,19 @@ def activate_base(r,i):
     a,b=r['a'],r['b']; n=r['names'][i]
     if r['cd'][i]>1e-8: return False
     if n=='Mine':
+        if len(r['mines'])==3:
+            for m in r['mines']:
+                l,t,rr,bb=m['rect']; x=(l+rr)/2; y=(t+bb)/2
+                for q in alive(r):
+                    if point_rect_dist(x,y,box(q))<=MINE_RADIUS:
+                        q['slow']=max(q.get('slow',0),2)
+                        if q.get('dash',0)>0: q['dash']=0; q['stun']=max(q['stun'],.5)
+                r['fx'].append(dict(kind='mineBlast',x=x,y=y,r=MINE_RADIUS,t=.5,color=RED,ringOnly=True))
+            r['mines']=[]; r['mineCDMax']=MINE_RESET_CD; r['cd'][i]=MINE_RESET_CD; event(r,'mineDetonate'); return True
         rect=(b['x']-18,b['y']-10,b['x']+18,b['y'])
-        if len(r['mines'])>=3 or not b['ground'] or any(overlap(rect,m['rect']) for m in r['mines']): return False
-        r['mines'].append(dict(rect=rect,t=0,support=support(b))); event(r,n); return True
+        if not b['ground'] or any(overlap(rect,m['rect']) for m in r['mines']): return False
+        r['mines'].append(dict(rect=rect,t=0,support=support(b)))
+        r['mineCDMax']=MINE_ARM_CD if len(r['mines'])==3 else MINE_PLACE_CD; r['cd'][i]=r['mineCDMax']; event(r,n); return True
     r['cd'][i]=CDMAX[i]; event(r,n)
     if new_ability(r,n,a,b): return True
     if n=='Ghost': a['ghost']=3
@@ -504,7 +515,7 @@ def state(r,slot):
     runner_slot=primary['slot']; names=r['ability_names'][runner_slot][:2]+r['ability_names'][oni][2:]; cd=r['cooldowns'][runner_slot][:2]+r['cooldowns'][oni][2:]
     inp=r['inputs'][slot]
     # Only the recipient's own input acknowledgements are needed by prediction.
-    return dict(type='state',map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},names=names,cd=cd,cdmax=CDMAX,shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
+    return dict(type='state',map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},names=names,cd=cd,cdmax=CDMAX,mineCDMax=r.get('mineCDMax',5),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
 def send_state(r):
     for slot,ws in r['clients'].items(): broadcast([ws],pack(state(r,slot)))
     r['events']=[]
@@ -537,7 +548,7 @@ def begin(r,rematch=False):
     for a in actors.values(): a['y']=680; safe(a)
     for i,a in actors.items(): a['bot']=i not in r['clients']
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
-    r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None,anchorTarget=None)
+    r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],mineCDMax=5,fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None,anchorTarget=None)
     for slot,ws in r['clients'].items(): broadcast([ws],pack(dict(type='start',code=r['code'],role=r['roles'][slot],state=state(r,slot))))
 def remove_room(r,reason):
     rooms.pop(r['code'],None); r['closed']=True
@@ -545,8 +556,8 @@ def remove_room(r,reason):
 
 async def handler(ws):
     path=ws.request.path.split('?')[0]
-    if path!='/ws134':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.4'); return
+    if path!='/ws135':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.5'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -650,11 +661,11 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws134'): return connection.respond(200,'TAG BATTLE v13.4 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws135'): return connection.respond(200,'TAG BATTLE v13.5 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v13.4 listening',flush=True)
+        print('TAG BATTLE v13.5 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
