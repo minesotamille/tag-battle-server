@@ -4,7 +4,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='16.0'
+VERSION='17.2'
 PROTOCOL=16
 SKIN_IDS={r:{'skin_'+r+'_'+i for i in ids} for r,ids in {'runner':('border','racing','twilight','galaxy'),'oni':('border','racing','sunset','nova')}.items()}
 def clean_skins(value):
@@ -75,6 +75,7 @@ BALANCE = {
     'wallLife': 5,
     # Result scoring (whole completed seconds and distance units).
     'scoreSurvive': 1, 'scoreEscape': 200, 'scoreDistanceUnit': 100,
+    'scoreVictory1': 200, 'scoreVictory2': 100, 'scoreVictory3': 50,
     'scoreNearRadius': 300, 'scoreNear': 3,
     'scoreCatch1': 300, 'scoreCatch2': 160, 'scoreCatch3': 120, 'scoreRemaining': 3,
 }
@@ -614,20 +615,22 @@ def result_rows(r):
     runners=[i for i,a in r['actors'].items() if a['kind']=='runner']
     survived={i:min(elapsed,r['stats'][i]['caughtAt']) if r['stats'][i]['caughtAt'] is not None else elapsed for i in runners}
     caught=sum(r['stats'][i]['caughtAt'] is not None for i in runners)
+    survivors=len(runners)-caught
     rows=[]
     for i,v in sorted(r['stats'].items()):
         a=r['actors'][i]; runner=a['kind']=='runner'; escaped=runner and v['caughtAt'] is None and r['winner']=='RUNNER WINS!'
+        victory_bonus=BALANCE['scoreVictory'+str(survivors)] if escaped else 0
         move=math.floor((v['distance']+1e-7)/BALANCE['scoreDistanceUnit'])
         if runner:
             duration=survived[i]
-            points=move+math.floor(duration+1e-7)*BALANCE['scoreSurvive']+int(escaped)*BALANCE['scoreEscape']+min(v['nearTicks'],round(duration*60))//60*BALANCE['scoreNear']
+            points=move+math.floor(duration+1e-7)*BALANCE['scoreSurvive']+int(escaped)*BALANCE['scoreEscape']+victory_bonus+min(v['nearTicks'],round(duration*60))//60*BALANCE['scoreNear']
             # Survival time determines rank; equal times share a rank. Surviving beats a final-tick capture.
             rank=1+sum((r['stats'][j]['caughtAt'] is None,survived[j])>(v['caughtAt'] is None,duration) for j in runners)
         else:
             duration=None; rank=None
             points=move+caught*BALANCE['scoreCatch'+str(len(runners))]
             if r['winner']=='ONI WINS!' and caught==len(runners): points+=math.floor(max(0,r['limit']-elapsed)+1e-7)*BALANCE['scoreRemaining']
-        rows.append(dict(slot=i,role=a['kind'],skin=a.get('skin','oni' if a['kind']=='oni' else 'nige'),bot=a.get('bot',False),name=('CPU '+str(i+1) if a.get('bot') else r.get('player_names',{}).get(i,player_name('',i))),skill=v['skill'],ult=v['ult'],caughtAt=v['caughtAt'],survival=duration,escaped=escaped,rank=rank,points=points,caught=caught if not runner else None))
+        rows.append(dict(slot=i,role=a['kind'],skin=a.get('skin','oni' if a['kind']=='oni' else 'nige'),bot=a.get('bot',False),name=('CPU '+str(i+1) if a.get('bot') else r.get('player_names',{}).get(i,player_name('',i))),skill=v['skill'],ult=v['ult'],caughtAt=v['caughtAt'],survival=duration,escaped=escaped,rank=rank,points=points,victoryBonus=victory_bonus,caught=caught if not runner else None))
     return rows
 
 def match_reward(r,slot):
