@@ -1,5 +1,5 @@
-"""TAG BATTLE v12.1: server-authoritative movement and room matchmaking."""
-import asyncio, json, os, secrets, time, math, zlib, base64
+"""TAG BATTLE v12.2: server-authoritative movement and room matchmaking."""
+import asyncio, json, os, secrets, time, math, zlib, base64, random
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
@@ -164,7 +164,7 @@ def clone_control(r):
         if not options: return move(target['x']),False
         def cost(e):
             l,t,w,h=PLATFORMS[e[0]]
-            return abs(e[1]-a['x'])/300+e[6]/60+abs(e[5]-(target['x'] if e[0]==goal else clamp(target['x'],l,l+w)))/440+(4 if ai.get('bad')==(fr,e) else 0)
+            return abs(e[1]-a['x'])/300+e[6]/60+abs(e[5]-(target['x'] if e[0]==goal else clamp(target['x'],l,l+w)))/440+(4 if ai.get('bad')==(fr,e) else 0)+(ai['rng'].uniform(0,.17) if 'rng' in ai else 0)
         nav=ai['nav']=dict(edge=min(options,key=cost),phase='approach',**{'from':fr},goal=goal,t=0,left=False)
     e=nav['edge']; dx=move(e[1])
     if dx: return dx,False
@@ -183,12 +183,12 @@ def bot_control(r,slot):
             target=ai.get('last',dict(a,x=180 if a['x']>550 else 920,y=680,ghost=0))
             if distance(center(a),center(target))<55: target=dict(target,x=180 if a['x']>550 else 920,y=680,ground=False,ghost=0); ai['last']=target; ai['nav']=None
         d=distance(center(a),center(target)); names=r['ability_names'][slot]
-        if visible and tick%[45,24,12,6][level]==slot:
+        if visible and (tick+ai.get('skill_phase',0))%[45,24,12,6][level]==0:
             if (names[2]=='Speed' and d>65) or (names[2]=='Mine' and d<240) or (names[2]=='Recall' and d<250): activate(r,slot,2)
             if names[3]=='Clone' or (names[3]=='Giant' and d<150) or (names[3]=='Blast' and d<180): activate(r,slot,3)
     else:
         d=distance(center(a),center(b)); names=r['ability_names'][slot]
-        if tick%[45,24,12,6][level]==slot:
+        if (tick+ai.get('skill_phase',0))%[45,24,12,6][level]==0:
             if d<230 and (names[0]!='Snowball' or abs(a['y']-b['y'])<45): activate(r,slot,0)
             if (names[1]=='Impact' and d<230) or (names[1]=='Swap' and d<140 and b['ground'] and not a['ground']) or (names[1]=='Wrap' and d<250 and min(a['x'],1100-a['x'])<140): activate(r,slot,1)
         fr=support(a)
@@ -203,9 +203,9 @@ def bot_control(r,slot):
                     x=clamp(x,20+a['size']/2,1080-a['size']/2)
                     gap=abs(x-b['x'])+1.2*abs(y-b['y'])
                     cost=HOPS[i][fr]*[145,105,75,55][level]+abs(x-a['x'])*.18
-                    candidates.append((gap-cost- max(0,90-min(x,1100-x))*.8,i,x))
+                    candidates.append((gap-cost- max(0,90-min(x,1100-x))*.8+ai.get('bias',0)*(x-550)+ai['rng'].uniform(-22,22),i,x))
             if candidates:
-                _,i,x=max(candidates); goal=(i,x); ai['escape']=goal; ai['until']=tick+[75,60,45,30][level]; ai['nav']=None
+                _,i,x=max(candidates); goal=(i,x); ai['escape']=goal; ai['until']=tick+[75,60,45,30][level]+ai['rng'].randrange(5,22); ai['nav']=None
         if goal is None: return sign(a['x']-b['x']),False
         i,x=goal; target=dict(x=x,y=PLATFORMS[i][1],size=30,ground=True,ghost=0)
     # The existing graph navigator was written for a clone; the same physics apply to CPU players.
@@ -348,11 +348,17 @@ def begin(r,rematch=False):
             if i not in r['clients']: r['loadouts'][i]=[secrets.randbelow(3) for _ in range(4)]
     set_map(r['active_map'])
     oni=next(i for i in slots(r) if r['roles'][i]=='oni'); runners=[i for i in slots(r) if i!=oni]
-    actors={oni:dict(player(920,'oni'),slot=oni,caught=False)}
-    for i,x in zip(runners,[180,360,540]): actors[i]=dict(player(x,'runner'),slot=i,caught=False)
+    # Give each match a new formation while keeping initial enemies apart.
+    rng=random.Random(secrets.randbits(64)); flip=rng.choice((False,True))
+    oni_x=rng.uniform(820,1010); runner_xs=[rng.uniform(85,185),rng.uniform(300,400),rng.uniform(515,615)]
+    rng.shuffle(runner_xs)
+    if flip: oni_x=1100-oni_x; runner_xs=[1100-x for x in runner_xs]
+    actors={oni:dict(player(oni_x,'oni'),slot=oni,caught=False)}
+    for i,x in zip(runners,runner_xs): actors[i]=dict(player(x,'runner'),slot=i,caught=False)
+    for a in actors.values(): a['y']=680; safe(a)
     for i,a in actors.items(): a['bot']=i not in r['clients']
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
-    r.update(botAI={i:{} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0)
+    r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0)
     for slot,ws in r['clients'].items(): broadcast([ws],pack(dict(type='start',code=r['code'],role=r['roles'][slot],state=state(r,slot))))
 def remove_room(r,reason):
     rooms.pop(r['code'],None); r['closed']=True
@@ -360,8 +366,8 @@ def remove_room(r,reason):
 
 async def handler(ws):
     path=ws.request.path.split('?')[0]
-    if path!='/ws121':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v12.1'); return
+    if path!='/ws122':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v12.2'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -459,11 +465,11 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws121'): return connection.respond(200,'TAG BATTLE v12.1 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws122'): return connection.respond(200,'TAG BATTLE v12.2 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v12.1 listening',flush=True)
+        print('TAG BATTLE v12.2 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
