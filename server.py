@@ -1,4 +1,4 @@
-"""TAG BATTLE v13.3: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v13.4: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -54,7 +54,7 @@ def can_tag(a,b):
     return min(x[2],y[2])-max(x[0],y[0])>e and min(x[3],y[3])-max(x[1],y[1])>e
 def center(a): return (a['x'],a['y']-a['size']/2)
 def distance(a,b): return math.hypot(a[0]-b[0],a[1]-b[1])
-def ghost_visible(a,b): return not a.get('ghost') or distance(center(a),center(b))<100
+def ghost_visible(a,b): return not a.get('ghost') or distance(center(a),center(b))<200
 def safe(a):
     h=a['size']/2; lo=20+h; hi=1100-lo; low=90+a['size']; high=680
     x=clamp(a['x'],lo,hi); y=clamp(a['y'],low,high)
@@ -545,8 +545,8 @@ def remove_room(r,reason):
 
 async def handler(ws):
     path=ws.request.path.split('?')[0]
-    if path!='/ws133':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.3'); return
+    if path!='/ws134':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.4'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -638,7 +638,9 @@ async def tick_loop():
                 if inp['skill']: activate(r,slot,base)
                 if inp['ult']: activate(r,slot,base+1)
                 inp['skill']=inp['ult']=False
+                was_shield=a.get('shield',0)
                 physics(a,inp['move'],inp['jump']); inp['jump']=False; inp['ack']=inp['seq']
+                if was_shield>0 and a['shield']==0 and a['shieldSlow']==2: event(r,'shieldExpire')
             r['ticks']+=1; update_effects(r)
             if now-r['start']>3600: remove_room(r,'expired'); continue
             if r['winner']: r['phase']='result'; r['updated']=now
@@ -648,11 +650,11 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws133'): return connection.respond(200,'TAG BATTLE v13.3 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws134'): return connection.respond(200,'TAG BATTLE v13.4 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v13.3 listening',flush=True)
+        print('TAG BATTLE v13.4 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
