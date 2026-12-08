@@ -1,16 +1,17 @@
-"""TAG BATTLE v18.0: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v18.1: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random, hashlib
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='18.0'
+VERSION='18.1'
 PROTOCOL=18
-import accounts
+import accounts, social
 from collections import defaultdict, deque
 DB_READY=False
 DB_LIMIT=asyncio.Semaphore(4)
 AUTH_LIMITS={}
+SOCIAL_LIMITS={}
 
 async def db_call(fn,*args):
     if not DB_READY: raise accounts.AccountError('db_unavailable')
@@ -20,7 +21,7 @@ async def db_init_loop():
     global DB_READY
     while not DB_READY:
         try:
-            await asyncio.to_thread(accounts.init); DB_READY=True; print('Account database ready',flush=True)
+            await asyncio.to_thread(accounts.init); await asyncio.to_thread(social.init); DB_READY=True; print('Account database ready',flush=True)
         except Exception as e:
             print('Account database unavailable:',type(e).__name__,flush=True); await asyncio.sleep(20)
 
@@ -48,7 +49,29 @@ async def account_handler(ws):
         raw=await asyncio.wait_for(ws.recv(),20); m=json.loads(raw)
         if not isinstance(m,dict): raise accounts.AccountError('bad_request')
         if not account_rate(ws,m):raise accounts.AccountError('rate_limit')
-        data=await db_call(accounts.request,m)
+        action=m.get('action')
+        if isinstance(action,str) and action.startswith('social_'):
+            token=m.get('token')
+            if not accounts.valid_token(token): raise accounts.AccountError('auth_required')
+            now=time.monotonic(); key=accounts.digest(token)
+            for k,t in list(SOCIAL_LIMITS.items()):
+                if now-t[0]>=60: del SOCIAL_LIMITS[k]
+            t=SOCIAL_LIMITS.get(key,(now,0))
+            if len(SOCIAL_LIMITS)>=10000 and key not in SOCIAL_LIMITS or t[1]>=90: raise accounts.AccountError('rate_limit')
+            SOCIAL_LIMITS[key]=(t[0],t[1]+1)
+            info=None
+            if action=='social_invite':
+                uid=(await db_call(accounts.request,dict(action='profile',token=token)))['profile']['id']
+                code=m.get('code'); r=rooms.get(code) if isinstance(code,str) else None
+                if not invite_room(r,uid): raise accounts.AccountError('room_unavailable')
+                info=dict(uid=uid,code=code,instance=r['instance'])
+            data=await db_call(social.request,m,info)
+            if action=='social_invite_accept':
+                r=rooms.get(data.get('code'))
+                if data.get('expired') or not invite_room(r,data.get('sender')) or r['instance']!=data['instance'] or data['uid'] in r['accounts'].values(): raise accounts.AccountError('room_unavailable')
+                data=dict(code=r['code'],instance=r['instance'])
+        else:
+            data=await db_call(accounts.request,m)
         await send(ws,dict(ok=True,**data))
     except accounts.AccountError as e: await send(ws,dict(ok=False,reason=str(e)))
     except (ConnectionClosed,asyncio.TimeoutError): pass
@@ -720,10 +743,13 @@ def new_input(): return dict(move=0,jump=False,skill=False,ult=False,last=time.m
 def slots(r):
     ids=sorted(set(r['clients'])|set(r.get('reserved',{}))); return sorted(ids+[i for i in range(4) if i not in ids][:r['capacity']-len(ids)])
 def assign_roles(r,oni): r['roles']=['oni' if i==oni else 'runner' for i in range(4)]
+def invite_room(r,uid):
+    return bool(r and uid and not r['closed'] and r['mode']=='room' and r['phase']=='lobby' and len(r['clients'])+len(r['reserved'])<r['capacity'] and any(r['accounts'].get(i)==uid for i in r['clients']))
+
 def create_room(ws,m,now,mode='room'):
     code=f'{secrets.randbelow(1000000):06d}'
     while code in rooms: code=f'{secrets.randbelow(1000000):06d}'
-    r=dict(code=code,mode=mode,accounts={},clients={0:ws},player_names={0:player_name(m.get('name'),0)},player_skins={0:clean_skins(m.get('skins'))},reserved={},tokens={},leader=0,roles=['oni','runner','runner','runner'],capacity=4 if mode=='match' else 2,difficulty=1,random=False,limit=60,map='random' if mode=='match' else 'classic',updated=now,phase='queue' if mode=='match' else 'lobby',deadline=now+MATCH_WAIT,closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
+    r=dict(code=code,instance=secrets.token_hex(16),mode=mode,accounts={},clients={0:ws},player_names={0:player_name(m.get('name'),0)},player_skins={0:clean_skins(m.get('skins'))},reserved={},tokens={},leader=0,roles=['oni','runner','runner','runner'],capacity=4 if mode=='match' else 2,difficulty=1,random=False,limit=60,map='random' if mode=='match' else 'classic',updated=now,phase='queue' if mode=='match' else 'lobby',deadline=now+MATCH_WAIT,closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
     rooms[code]=r
     return r
 
@@ -905,7 +931,7 @@ async def handler(ws):
                 slot=0; room=create_room(ws,m,now); room['accounts'][slot]=account['id'] if account else None; await issue_session(room,slot,ws); publish(room); continue
             if typ=='join' and room is None:
                 code=m.get('code'); target=rooms.get(code) if isinstance(code,str) else None
-                if not target or target.get('mode')=='match' or target['closed'] or target['phase']!='lobby' or len(target['clients'])+len(target['reserved'])>=target['capacity']:
+                if not target or (m.get('inviteInstance') is not None and m.get('inviteInstance')!=target['instance']) or target.get('mode')=='match' or target['closed'] or target['phase']!='lobby' or len(target['clients'])+len(target['reserved'])>=target['capacity']:
                     await send(ws,dict(type='error',reason='not_found')); continue
                 room=target; slot=next(i for i in range(4) if i not in room['clients'] and i not in room['reserved']); room['clients'][slot]=ws; room.setdefault('player_names',{})[slot]=player_name(m.get('name'),slot); room.setdefault('player_skins',{})[slot]=clean_skins(m.get('skins')); room['loadouts'][slot]=[0,0,0,0]; room['accounts'][slot]=account['id'] if account else None; await issue_session(room,slot,ws); lobby(room); continue
             if not room or room['closed'] or room['clients'].get(slot) is not ws: continue
@@ -1015,7 +1041,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v18.0 listening',flush=True)
+        print('TAG BATTLE v18.1 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
