@@ -1,15 +1,18 @@
-# TAG BATTLE v13.7
+# TAG BATTLE v14.0
 
-Python WebSocket server for 2–4 player rooms. Empty slots are filled by server-controlled CPUs; roles may include CPU Oni. The leader sets capacity, role, map, time and CPU difficulty. Only human players must ready up and vote for a rematch. No late joining during a match.
+## 更新手順
+1. GitHubの `server.py` をサーバーZIPのものに差し替える（Renderが自動デプロイ）。
+2. Cloudflare Workersの静的ファイルをPWA ZIPで更新する。
+3. ゲームを再読み込みする。WebSocket接続先 `/ws14`、protocol 14、version 14.0。
 
-Deploy `server.py` to the existing Render service. Use the v13.7 PWA (WebSocket `/ws137`). Health: `TAG BATTLE v13.7 server ready`.
+## 能力調整
+`server.py` 冒頭の `BALANCE` が主要能力パラメーターの正本。オンライン接続時にサーバーから受信し、クライアントの表示・予測・能力説明にも反映する。オンラインの数値変更のみならサーバーの再デプロイで反映される。CPU戦・プラクティス（オフライン）は同梱の既定値を使うので、ソースキットの `python build.py` でPWAを再生成して更新する。ルール構造や通信仕様の変更は両方更新が必要。ゲームのロジックは従来のv13.7を維持。
 
-Each match uses a new separated spawn formation and varied CPU route choices.
+## 通信復帰
+意図しない切断時は対戦を中断してロビーへ戻り、60秒間同じ座席・能力・ルーム設定を保持する。再接続待ちの間は対戦開始不可。トークンを使って同じタブで自動復帰・再読み込み復帰できる。期限切れやサーバー再起動時は再入室が必要。意図的な退出では座席を解放する。試合途中から再開する機能ではない。
 
-Ghost visibility radius: 100px. Shield lasts 4s, expiry slows for 1s and emits a sound event; the existing shieldSlow timer drives the visual effect.
+## 結果
+サーバーは成功した能力使用回数と移動距離（テレポート除外）、捕獲時間を集計して試合終了時に送信。勝敗は従来どおりチーム単位。端末内勝率はCPU戦とルーム戦を別々に保存し、アカウント間で共有しない。
 
-Mine detonation radius: 75px. Mine slow reduces horizontal speed to 25% for 2s; jumping remains enabled. Mine hits cancel dashes without adding stun.
-Mine contact starts a fresh 5-second placement cooldown for Oni; remaining mines are preserved.
-Contact-triggered mines use the same 75px area damage and visual effect as manual detonation; other mines remain armed.
-
-Balance: Dash Through 400px / 7s CT; Impact 15s CT; Speed 1.25x for 3s; Shrink gravity 75%; Oni passes blockades; Recall reactivation within 5s, then 5s cooldown after return or expiry.
+## 開発用
+ソースキット内 `client/src` は元の実行順に分割したJavaScript、`client/style.css` はCSS、`client/template.html` はHTML構造。`client/order.json` が結合順序。`python build.py` で従来どおり単一HTMLのPWAと単一Pythonサーバーを `dist/` に生成する。描画画像とCPU経路データは大きなデータファイルとして隔離。サーバーは既存Renderの起動方法を維持するため単一ファイルのまま、機能別の見出しを追加。
