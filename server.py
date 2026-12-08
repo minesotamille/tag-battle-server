@@ -1,4 +1,4 @@
-"""TAG BATTLE v13.1: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v13.2: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -243,7 +243,7 @@ def event(r,name): r['events'].append(name)
 def fx(r,x,y,radius,color): r['fx'].append(dict(x=x,y=y,r=radius,t=.5,color=color))
 def new_ability(r,n,a,b):
     q=a if n in ('DashThrough','DoubleJump','GuardianShield') else b
-    if n=='DashThrough': q['dash']=.30; q['dashDir']=q.get('face') or 1; q['knock']=q['knockTime']=q['slide']=0
+    if n=='DashThrough': q['dash']=.45; q['dashDir']=q.get('face') or 1; q['knock']=q['knockTime']=q['slide']=0
     elif n=='DoubleJump': q['airJump']=1
     elif n=='GuardianShield': q['shield']=3; q['shieldSlow']=0
     elif n=='Anchor':
@@ -345,6 +345,17 @@ def activate(r,slot,i):
     r['a']=a if base==0 else alive(r)[0]
     r['names']=r['ability_names'][slot]; r['cd']=r['cooldowns'][slot]
     return activate_base(r,i)
+def snow_wall_hit(r,s,old,nearest):
+    wall=None; dist=nearest
+    for p in r['blockades']:
+        if not p['t']-3<=s['y']<=p['b']+3 or max(old,s['x'])+3<p['l'] or min(old,s['x'])-3>p['r']: continue
+        entry=max(0,p['l']-old-3 if s['d']>0 else old-p['r']-3)
+        if entry<=dist: wall=p; dist=entry
+    if wall is None: return False
+    r['blockades'].remove(wall)
+    r['fx'].append(dict(kind='wallBreak',x=(wall['l']+wall['r'])/2,y=s['y'],top=wall['t'],bottom=wall['b'],width=wall['w'],dir=s['d'],t=.85))
+    event(r,'wallBreak'); return True
+
 def update_effects(r):
     runners=alive(r); b=r['b']
     for k in ('recall','blast'):
@@ -367,6 +378,7 @@ def update_effects(r):
             if not t<=s['y']<=bb or max(old,s['x'])<l or min(old,s['x'])>rr: continue
             entry=max(0,l-old if s['d']>0 else old-rr)
             if entry<nearest: hit=q; nearest=entry
+        if snow_wall_hit(r,s,old,nearest): continue
         if hit is not None:
             if hit is r['clone']: r['clone']=None; r['cloneTime']=0
             else: b['slow']=2
@@ -459,8 +471,8 @@ def remove_room(r,reason):
 
 async def handler(ws):
     path=ws.request.path.split('?')[0]
-    if path!='/ws131':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.1'); return
+    if path!='/ws132':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.2'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -561,11 +573,11 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws131'): return connection.respond(200,'TAG BATTLE v13.1 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws132'): return connection.respond(200,'TAG BATTLE v13.2 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v13.1 listening',flush=True)
+        print('TAG BATTLE v13.2 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
