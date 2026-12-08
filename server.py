@@ -1,10 +1,10 @@
-"""TAG BATTLE v14.2: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v14.3: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random, hashlib
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='14.2'
+VERSION='14.3'
 PROTOCOL=14
 RECONNECT_SECONDS=60
 def player_name(value,slot):
@@ -631,8 +631,10 @@ def state(r,slot):
     primary=self_actor if role=='runner' else runners[0]
     runner_slot=primary['slot']; names=r['ability_names'][runner_slot][:2]+r['ability_names'][oni][2:]; cd=r['cooldowns'][runner_slot][:2]+r['cooldowns'][oni][2:]
     inp=r['inputs'][slot]
+    # Publish direction only for actors whose coordinates are already visible.
+    motion={a['slot']:r['inputs'][a['slot']]['move'] for a in [r['b'],*runners] if a is r['b'] or not masked(a).get('hidden')}
     # Only the recipient's own input acknowledgements are needed by prediction.
-    return dict(type='state',map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],results=result_rows(r) if r['winner'] else None,tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},names=names,cd=cd,cdmax=[ability_cd(n,i) for i,n in enumerate(names)],mineCDMax=r.get('mineCDMax',5),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
+    return dict(type='state',map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],results=result_rows(r) if r['winner'] else None,tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},motion=motion,names=names,cd=cd,cdmax=[ability_cd(n,i) for i,n in enumerate(names)],mineCDMax=r.get('mineCDMax',5),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
 def send_state(r):
     for slot,ws in r['clients'].items(): broadcast([ws],pack(state(r,slot)))
     r['events']=[]
@@ -828,7 +830,8 @@ async def tick_loop():
             update_effects(r)
             if now-r['start']>3600: remove_room(r,'expired'); continue
             if r['winner']: r['phase']='result'; r['updated']=now
-            if r['ticks']%2==0 or r['winner']: send_state(r)
+            # Send capture events immediately, rather than waiting for the next 30 Hz snapshot.
+            if r['ticks']%2==0 or r['winner'] or 'tag' in r['events']: send_state(r)
         next_tick+=DT
         if next_tick<time.monotonic()-.1: next_tick=time.monotonic()
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
@@ -838,7 +841,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v14.2 listening',flush=True)
+        print('TAG BATTLE v14.3 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
