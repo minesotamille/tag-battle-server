@@ -1,4 +1,4 @@
-"""TAG BATTLE v12: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v12.1: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -170,6 +170,49 @@ def clone_control(r):
     if dx: return dx,False
     nav['phase']='travel'; nav['t']=1; return e[2],bool(e[3])
 
+def bot_control(r,slot):
+    a=r['actors'][slot]; ai=r['botAI'][slot]; level=r['difficulty']; tick=r['ticks']; b=r['b']
+    if a['stun'] or a['knockTime']: ai.pop('nav',None); return 0,False
+    if a['kind']=='oni':
+        visible=[q for q in alive(r) if not q['ghost']]
+        if visible:
+            target=min(visible,key=lambda q:distance(center(a),center(q)))
+            if ai.get('target')!=target['slot']: ai['nav']=None; ai['target']=target['slot']
+        else:
+            # Search last seen location rather than tracking a hidden player.
+            target=ai.get('last',dict(a,x=180 if a['x']>550 else 920,y=680,ghost=0))
+            if distance(center(a),center(target))<55: target=dict(target,x=180 if a['x']>550 else 920,y=680,ground=False,ghost=0); ai['last']=target; ai['nav']=None
+        d=distance(center(a),center(target)); names=r['ability_names'][slot]
+        if visible and tick%[45,24,12,6][level]==slot:
+            if (names[2]=='Speed' and d>65) or (names[2]=='Mine' and d<240) or (names[2]=='Recall' and d<250): activate(r,slot,2)
+            if names[3]=='Clone' or (names[3]=='Giant' and d<150) or (names[3]=='Blast' and d<180): activate(r,slot,3)
+    else:
+        d=distance(center(a),center(b)); names=r['ability_names'][slot]
+        if tick%[45,24,12,6][level]==slot:
+            if d<230 and (names[0]!='Snowball' or abs(a['y']-b['y'])<45): activate(r,slot,0)
+            if (names[1]=='Impact' and d<230) or (names[1]=='Swap' and d<140 and b['ground'] and not a['ground']) or (names[1]=='Wrap' and d<250 and min(a['x'],1100-a['x'])<140): activate(r,slot,1)
+        fr=support(a)
+        # Replan on a platform; preserve the selected escape route while airborne.
+        goal=ai.get('escape')
+        if fr>=0 and (goal is None or goal[0] not in ACTIVE_IDS or tick>=ai.get('until',0) or (fr==goal[0] and abs(a['x']-goal[1])<20)):
+            candidates=[]
+            for i in ACTIVE_IDS:
+                if HOPS[i][fr]>=999: continue
+                l,y,w,h=PLATFORMS[i]
+                for x in (l+min(35,w/2),l+w/2,l+w-min(35,w/2)):
+                    x=clamp(x,20+a['size']/2,1080-a['size']/2)
+                    gap=abs(x-b['x'])+1.2*abs(y-b['y'])
+                    cost=HOPS[i][fr]*[145,105,75,55][level]+abs(x-a['x'])*.18
+                    candidates.append((gap-cost- max(0,90-min(x,1100-x))*.8,i,x))
+            if candidates:
+                _,i,x=max(candidates); goal=(i,x); ai['escape']=goal; ai['until']=tick+[75,60,45,30][level]; ai['nav']=None
+        if goal is None: return sign(a['x']-b['x']),False
+        i,x=goal; target=dict(x=x,y=PLATFORMS[i][1],size=30,ground=True,ghost=0)
+    # The existing graph navigator was written for a clone; the same physics apply to CPU players.
+    move,jump=clone_control(dict(clone=a,a=target,cloneAI=ai))
+    if level<2 and a['ground'] and not jump and not ai.get('nav') and tick%60 < (12 if level==0 else 4): return 0,False
+    return move,jump
+
 def event(r,name): r['events'].append(name)
 def fx(r,x,y,radius,color): r['fx'].append(dict(x=x,y=y,r=radius,t=.5,color=color))
 def activate_base(r,i):
@@ -276,35 +319,40 @@ def room_send(r,obj): broadcast(list(r['clients'].values()),pack(obj))
 def state(r,slot):
     role=r['roles'][slot]; self_actor=r['actors'][slot]; oni=r['oni_slot']; runners=[a for a in r['actors'].values() if a['kind']=='runner']
     def masked(a):
-        if a.get('caught') or (role=='oni' and a['ghost'] and not r['winner']): return dict(kind='runner',hidden=True,caught=bool(a.get('caught')),size=a['size'],slot=a['slot'])
+        if a.get('caught') or (role=='oni' and a['ghost'] and not r['winner']): return dict(kind='runner',hidden=True,caught=bool(a.get('caught')),size=a['size'],slot=a['slot'],bot=a.get('bot',False))
         return a
     primary=self_actor if role=='runner' else runners[0]
     runner_slot=primary['slot']; names=r['ability_names'][runner_slot][:2]+r['ability_names'][oni][2:]; cd=r['cooldowns'][runner_slot][:2]+r['cooldowns'][oni][2:]
     inp=r['inputs'][slot]
     # Only the recipient's own input acknowledgements are needed by prediction.
-    return dict(type='state',map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},names=names,cd=cd,cdmax=CDMAX,shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],events=r['events'])
+    return dict(type='state',map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},names=names,cd=cd,cdmax=CDMAX,shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],events=r['events'])
 def send_state(r):
     for slot,ws in r['clients'].items(): broadcast([ws],pack(state(r,slot)))
     r['events']=[]
 def new_input(): return dict(move=0,jump=False,skill=False,ult=False,last=time.monotonic(),seq=0,ack=0)
+def slots(r):
+    ids=sorted(r['clients']); return sorted(ids+[i for i in range(4) if i not in ids][:r['capacity']-len(ids)])
 def assign_roles(r,oni): r['roles']=['oni' if i==oni else 'runner' for i in range(4)]
 def lobby(r,notice=''):
-    if not any(r['roles'][i]=='oni' for i in r['clients']): assign_roles(r,r['leader'])
+    if not any(r['roles'][i]=='oni' for i in slots(r)): assign_roles(r,r['leader'])
     r.update(phase='lobby',ready=set(),votes=set(),updated=time.monotonic(),revision=r['revision']+1)
     publish(r,notice)
 def publish(r,notice=''):
     for slot,ws in r['clients'].items():
-        broadcast([ws],pack(dict(type='lobby',code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),roles=r['roles'],random=r['random'],limit=r['limit'],map=r.get('map','classic'),capacity=r['capacity'],ready=slot in r['ready'],readyPlayers=list(r['ready']),allReady=all(i in r['ready'] for i in r['clients'] if i!=r['leader']),revision=r['revision'],notice=notice,loadout=r['loadouts'][slot])))
+        broadcast([ws],pack(dict(type='lobby',code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),slots=slots(r),difficulty=r['difficulty'],roles=r['roles'],random=r['random'],limit=r['limit'],map=r.get('map','classic'),capacity=r['capacity'],ready=slot in r['ready'],readyPlayers=list(r['ready']),allReady=all(i in r['ready'] for i in r['clients'] if i!=r['leader']),revision=r['revision'],notice=notice,loadout=r['loadouts'][slot])))
 def begin(r,rematch=False):
     if not rematch:
         selection=r.get('map','classic'); r['active_map']=secrets.choice(tuple(MAPS)) if selection=='random' else selection
-        if r['random']: assign_roles(r,secrets.choice(tuple(r['clients'])))
+        if r['random']: assign_roles(r,secrets.choice(slots(r)))
+        for i in slots(r):
+            if i not in r['clients']: r['loadouts'][i]=[secrets.randbelow(3) for _ in range(4)]
     set_map(r['active_map'])
-    oni=next(i for i in r['clients'] if r['roles'][i]=='oni'); runners=[i for i in sorted(r['clients']) if i!=oni]
+    oni=next(i for i in slots(r) if r['roles'][i]=='oni'); runners=[i for i in slots(r) if i!=oni]
     actors={oni:dict(player(920,'oni'),slot=oni,caught=False)}
     for i,x in zip(runners,[180,360,540]): actors[i]=dict(player(x,'runner'),slot=i,caught=False)
+    for i,a in actors.items(): a['bot']=i not in r['clients']
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
-    r.update(actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0)
+    r.update(botAI={i:{} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0)
     for slot,ws in r['clients'].items(): broadcast([ws],pack(dict(type='start',code=r['code'],role=r['roles'][slot],state=state(r,slot))))
 def remove_room(r,reason):
     rooms.pop(r['code'],None); r['closed']=True
@@ -312,8 +360,8 @@ def remove_room(r,reason):
 
 async def handler(ws):
     path=ws.request.path.split('?')[0]
-    if path!='/ws12':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v12'); return
+    if path!='/ws121':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v12.1'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -331,7 +379,7 @@ async def handler(ws):
                 if len(rooms)>=MAX_ROOMS: await send(ws,dict(type='error',reason='busy')); continue
                 code=f'{secrets.randbelow(1000000):06d}'
                 while code in rooms: code=f'{secrets.randbelow(1000000):06d}'
-                slot=0; room=dict(code=code,clients={0:ws},leader=0,roles=['oni','runner','runner','runner'],capacity=2,random=False,limit=60,map='classic',updated=now,phase='lobby',closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
+                slot=0; room=dict(code=code,clients={0:ws},leader=0,roles=['oni','runner','runner','runner'],capacity=2,difficulty=1,random=False,limit=60,map='classic',updated=now,phase='lobby',closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
                 rooms[code]=room; publish(room); continue
             if typ=='join' and room is None:
                 code=m.get('code'); target=rooms.get(code) if isinstance(code,str) else None
@@ -345,9 +393,11 @@ async def handler(ws):
                 if typ=='config' and leader:
                     action=m.get('action'); changed=False
                     if action=='swap':
-                        ids=sorted(room['clients']); current=next(i for i in ids if room['roles'][i]=='oni'); assign_roles(room,ids[(ids.index(current)+1)%len(ids)]); room['random']=False; changed=True
+                        ids=slots(room); current=next(i for i in ids if room['roles'][i]=='oni'); assign_roles(room,ids[(ids.index(current)+1)%len(ids)]); room['random']=False; changed=True
                     elif action=='capacity' and type(m.get('capacity')) is int and len(room['clients'])<=m['capacity']<=4 and m['capacity']>=2 and room['capacity']!=m['capacity']:
                         room['capacity']=m['capacity']; changed=True
+                    elif action=='difficulty' and type(m.get('difficulty')) is int and 0<=m['difficulty']<=3 and room['difficulty']!=m['difficulty']:
+                        room['difficulty']=m['difficulty']; changed=True
                     elif action=='random': room['random']=not room['random']; changed=True
                     elif action=='limit' and type(m.get('limit')) is int and m['limit'] in (30,60,120) and room['limit']!=m['limit']:
                         room['limit']=m['limit']; changed=True
@@ -358,7 +408,7 @@ async def handler(ws):
                     i=m['index']; room['loadouts'][slot][i]=m['value']; lobby(room)
                 elif typ=='ready' and not leader and len(room['clients'])>=2 and m.get('revision')==room['revision']:
                     (room['ready'].add if m.get('ready') is True else room['ready'].discard)(slot); room['updated']=now; publish(room)
-                elif typ=='start' and leader and len(room['clients'])==room['capacity'] and all(i in room['ready'] for i in room['clients'] if i!=room['leader']) and m.get('revision')==room['revision']:
+                elif typ=='start' and leader and all(i in room['ready'] for i in room['clients'] if i!=room['leader']) and m.get('revision')==room['revision']:
                     begin(room)
             elif phase=='playing' and typ=='input' and m.get('round')==room['round']:
                 d=m.get('move'); seq=m.get('seq'); inp=room['inputs'][slot]
@@ -368,7 +418,7 @@ async def handler(ws):
                 if typ=='lobby': lobby(room,'back')
                 elif typ=='rematch':
                     room['votes'].add(slot); room['updated']=now
-                    if len(room['votes'])==len(room['clients'])==room['capacity']: begin(room,True)
+                    if len(room['votes'])==len(room['clients']): begin(room,True)
                     else: room_send(room,dict(type='votes',players=list(room['votes']),round=room['round']))
     except ConnectionClosed: pass
     finally:
@@ -393,7 +443,9 @@ async def tick_loop():
                 r['cooldowns'][slot]=[max(0,c-DT) for c in r['cooldowns'][slot]]
                 if a.get('caught'): continue
                 base=0 if a['kind']=='runner' else 2; inp=r['inputs'][slot]
-                if now-inp['last']>.4: inp['move']=0; inp['jump']=inp['skill']=inp['ult']=False
+                if a.get('bot'):
+                    inp['move'],inp['jump']=bot_control(r,slot)
+                elif now-inp['last']>.4: inp['move']=0; inp['jump']=inp['skill']=inp['ult']=False
                 if inp['skill']: activate(r,slot,base)
                 if inp['ult']: activate(r,slot,base+1)
                 inp['skill']=inp['ult']=False
@@ -407,11 +459,11 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12'): return connection.respond(200,'TAG BATTLE v12 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws121'): return connection.respond(200,'TAG BATTLE v12.1 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v12 listening',flush=True)
+        print('TAG BATTLE v12.1 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
