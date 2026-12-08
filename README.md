@@ -1,7 +1,5 @@
-# TAG BATTLE v18.2 server
+# TAG BATTLE v18.3 server
 
-Upload server.py, accounts.py, social.py, requirements.txt together to the existing GitHub repository. Keep the Render build command `pip install -r requirements.txt` and start command `python server.py`. Set DATABASE_URL only in Render Environment, using the direct Neon URL. No manual SQL is needed; the schema initializes automatically. Check Render logs for `Account database ready` and health `/` for `database ready`. Account route `/ws18account`, game `/ws14`, protocol 18. Update PWA to v18.2 after server is live.
+Replace server.py, accounts.py, social.py and requirements.txt together. Render build `pip install -r requirements.txt`, start `python server.py`. Existing DATABASE_URL in Render Environment remains unchanged. No manual SQL needed; new tables and unique username mapping migrate automatically. Make a Neon backup/branch beforehand if possible. Existing IDs, coins, skins, sessions, friends and messages remain. Duplicate/invalid legacy usernames receive generated unique names; ID login still works. Do not run old v18.2 account writes against a v18.3 database; coordinate restoration if rolling back.
 
-Never commit credentials. Guest room battles are available without a DB; online matchmaking and shop require a valid account. Real Neon connection must be verified on deployment. See source README for migration limitations and recovery.
-
-Social schema initializes automatically; do not drop existing tb_accounts or other tables. Existing sessions remain valid. Client and server versions must both be 18.2.
+Health https://tag-battle-server.onrender.com/ must say v18.3 and database ready. Then deploy the PWA ZIP to Cloudflare. Client/server protocol 18, exact version 18.3. New routes: `/ws18spectate` (authenticated opt-in private room observation only); existing `/ws14` and `/ws18account`. Real Neon connectivity must be checked after deployment. See source README for rank/party/statistics limitations and tests.

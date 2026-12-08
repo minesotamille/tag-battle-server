@@ -9,11 +9,16 @@ SCHEMA=(
 '''CREATE INDEX IF NOT EXISTS tb_chat_sender ON tb_chat(sender,sent)''',
 '''CREATE TABLE IF NOT EXISTS tb_invites (id TEXT PRIMARY KEY, sender TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, recipient TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, room TEXT NOT NULL, instance TEXT NOT NULL, expires BIGINT NOT NULL, UNIQUE(sender,recipient,instance))''',
 '''CREATE INDEX IF NOT EXISTS tb_invites_recipient ON tb_invites(recipient,expires)''',
-'''CREATE TABLE IF NOT EXISTS tb_presence (account_id TEXT PRIMARY KEY REFERENCES tb_accounts(id) ON DELETE CASCADE, seen BIGINT NOT NULL)''')
+'''CREATE TABLE IF NOT EXISTS tb_presence (account_id TEXT PRIMARY KEY REFERENCES tb_accounts(id) ON DELETE CASCADE, seen BIGINT NOT NULL)''',
+'''CREATE TABLE IF NOT EXISTS tb_parties (id TEXT PRIMARY KEY, leader TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE)''',
+'''CREATE TABLE IF NOT EXISTS tb_party_members (account_id TEXT PRIMARY KEY REFERENCES tb_accounts(id) ON DELETE CASCADE, party TEXT NOT NULL REFERENCES tb_parties(id) ON DELETE CASCADE)''',
+'''CREATE TABLE IF NOT EXISTS tb_party_invites (id TEXT PRIMARY KEY, party TEXT NOT NULL REFERENCES tb_parties(id) ON DELETE CASCADE, recipient TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, expires BIGINT NOT NULL, UNIQUE(party,recipient))''',
+'''CREATE TABLE IF NOT EXISTS tb_party_lock (id INTEGER PRIMARY KEY)''')
 
 def init():
     with accounts.connect() as c:
         for sql in SCHEMA: c.execute(sql)
+        c.execute('INSERT INTO tb_party_lock(id) VALUES(1) ON CONFLICT DO NOTHING')
 
 def fail(s): raise accounts.AccountError(s)
 def target_id(v):
@@ -43,7 +48,7 @@ def list_state(c,uid,now):
         elif requester==uid: outgoing.append(v)
         else: incoming.append(v)
     invites=[dict(id=i,sender=s,name=n,expires=e) for i,s,n,e in c.execute('''SELECT i.id,i.sender,a.name,i.expires FROM tb_invites i JOIN tb_accounts a ON a.id=i.sender WHERE i.recipient=%s AND i.expires>%s ORDER BY i.expires DESC LIMIT 100''',(uid,now)).fetchall()]
-    return dict(friends=friends,incoming=incoming,outgoing=outgoing,invites=invites,username=accounts.get_profile(c,uid)['name'])
+    return dict(friends=friends,incoming=incoming,outgoing=outgoing,invites=invites,username=accounts.get_profile(c,uid)['name'],**party_state(c,uid,now))
 
 def request(m,room=None):
     action=m.get('action'); now=int(time.time())
@@ -52,11 +57,18 @@ def request(m,room=None):
         if action=='social_list':
             c.execute('INSERT INTO tb_presence(account_id,seen) VALUES(%s,%s) ON CONFLICT(account_id) DO UPDATE SET seen=excluded.seen',(uid,now))
             return list_state(c,uid,now)
+        if action.startswith('social_party_'):
+            return party_request(c,uid,m,now,room)
         if action=='social_search':
-            other=target_id(m.get('id'));lo,hi,row=pair(c,uid,other)
+            other=accounts.resolve(c,m.get('id'))
+            if not other:fail('friend_missing')
+            lo,hi,row=pair(c,uid,other)
             a=c.execute('SELECT name FROM tb_accounts WHERE id=%s',(other,)).fetchone()
             if not a: fail('friend_missing')
             return dict(player=dict(id=other,name=a[0],status='friend' if row and row[1] else 'sent' if row and row[0]==uid else 'received' if row else 'none'))
+        if action=='social_profile':
+            other=target_id(m.get('id'));lo,hi,row=pair(c,uid,other);require_friend(row)
+            return dict(public=accounts.public_profile(c,other))
         if action in ('social_request','social_accept','social_remove','social_chat','social_send','social_invite'):
             other=target_id(m.get('id'));lo,hi,row=pair(c,uid,other,lock=True)
             if action=='social_request':
@@ -101,3 +113,68 @@ def request(m,room=None):
             if expires<=now: return dict(expired=True)
             return dict(code=code,instance=instance,sender=other,uid=uid)
         fail('bad_request')
+
+# Party membership is separate from a match/room and persists across reconnects.
+def party_info(c,uid):
+    row=c.execute('SELECT p.id,p.leader FROM tb_parties p JOIN tb_party_members m ON p.id=m.party WHERE m.account_id=%s',(uid,)).fetchone()
+    return row
+
+def party_state(c,uid,now):
+    p=party_info(c,uid);group=None
+    if p:
+        members=[dict(id=i,name=n,online=bool(t and t>=now-35)) for i,n,t in c.execute('SELECT a.id,a.name,s.seen FROM tb_party_members m JOIN tb_accounts a ON a.id=m.account_id LEFT JOIN tb_presence s ON s.account_id=a.id WHERE m.party=%s ORDER BY a.id',(p[0],)).fetchall()]
+        group=dict(id=p[0],leader=p[1],members=members)
+    invitations=[dict(id=i,name=n,expires=e) for i,n,e in c.execute('SELECT i.id,a.name,i.expires FROM tb_party_invites i JOIN tb_parties p ON p.id=i.party JOIN tb_accounts a ON a.id=p.leader WHERE i.recipient=%s AND i.expires>%s ORDER BY i.expires DESC LIMIT 100',(uid,now)).fetchall()]
+    return dict(party=group,partyInvites=invitations)
+
+def party_request(c,uid,m,now,room):
+    # Serialize short party writes to avoid double joins or exceeding capacity.
+    c.execute('SELECT id FROM tb_party_lock WHERE id=1 FOR UPDATE').fetchone()
+    c.execute('DELETE FROM tb_party_invites WHERE expires<=%s',(now,))
+    action=m['action'];p=party_info(c,uid)
+    if action=='social_party_create':
+        if p:fail('party_exists')
+        pid=secrets.token_hex(16);c.execute('INSERT INTO tb_parties(id,leader) VALUES(%s,%s)',(pid,uid));c.execute('INSERT INTO tb_party_members(account_id,party) VALUES(%s,%s)',(uid,pid))
+    elif action=='social_party_leave':
+        if not p:fail('party_missing')
+        if p[1]==uid:c.execute('DELETE FROM tb_parties WHERE id=%s',(p[0],))
+        else:c.execute('DELETE FROM tb_party_members WHERE account_id=%s',(uid,))
+    elif action=='social_party_invite':
+        if not p or p[1]!=uid:fail('party_leader')
+        other=target_id(m.get('id'));_,_,rel=pair(c,uid,other);require_friend(rel)
+        if party_info(c,other):fail('party_exists')
+        if c.execute('SELECT COUNT(*) FROM tb_party_members WHERE party=%s',(p[0],)).fetchone()[0]>=4:fail('party_full')
+        c.execute('INSERT INTO tb_party_invites(id,party,recipient,expires) VALUES(%s,%s,%s,%s) ON CONFLICT(party,recipient) DO UPDATE SET expires=excluded.expires',(secrets.token_hex(16),p[0],other,now+180))
+    elif action in ('social_party_accept','social_party_decline'):
+        iid=m.get('invite')
+        if not isinstance(iid,str) or not re.fullmatch('[0-9a-f]{32}',iid):fail('invite_missing')
+        row=c.execute('SELECT i.party,p.leader FROM tb_party_invites i JOIN tb_parties p ON p.id=i.party WHERE i.id=%s AND i.recipient=%s AND i.expires>%s',(iid,uid,now)).fetchone()
+        if not row:fail('invite_missing')
+        if action=='social_party_accept':
+            if p:fail('party_exists')
+            _,_,rel=pair(c,uid,row[1]);require_friend(rel)
+            if c.execute('SELECT COUNT(*) FROM tb_party_members WHERE party=%s',(row[0],)).fetchone()[0]>=4:fail('party_full')
+            c.execute('INSERT INTO tb_party_members(account_id,party) VALUES(%s,%s)',(uid,row[0]));c.execute('DELETE FROM tb_party_invites WHERE recipient=%s',(uid,))
+        else:c.execute('DELETE FROM tb_party_invites WHERE id=%s',(iid,))
+    elif action=='social_party_kick':
+        if not p or p[1]!=uid:fail('party_leader')
+        other=target_id(m.get('id'))
+        if other==uid:fail('self_friend')
+        c.execute('DELETE FROM tb_party_members WHERE account_id=%s AND party=%s',(other,p[0]))
+    elif action=='social_party_room':
+        if not p or p[1]!=uid:fail('party_leader')
+        if not room or room['uid']!=uid:fail('room_unavailable')
+        others=[i for (i,) in c.execute('SELECT account_id FROM tb_party_members WHERE party=%s AND account_id<>%s',(p[0],uid)).fetchall() if i not in room.get('members',[])]
+        if len(others)>room['free']:fail('room_unavailable')
+        # Party invitations may only be sent to members who are still friends of the leader.
+        for other in others:
+            _,_,rel=pair(c,uid,other);require_friend(rel)
+            c.execute('INSERT INTO tb_invites(id,sender,recipient,room,instance,expires) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(sender,recipient,instance) DO UPDATE SET expires=excluded.expires',(secrets.token_hex(16),uid,other,room['code'],room['instance'],now+180))
+    else:fail('bad_request')
+    return list_state(c,uid,now)
+
+# Called by the authenticated spectator endpoint. Only accepted friends may watch.
+def watch_identity(token,other):
+    with accounts.connect() as c:
+        uid=accounts.auth(c,token);_,_,rel=pair(c,uid,other);require_friend(rel)
+        return uid
