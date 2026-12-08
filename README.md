@@ -1,7 +1,7 @@
-# TAG BATTLE v13.2
+# TAG BATTLE v13.3
 
 Python WebSocket server for 2–4 player rooms. Empty slots are filled by server-controlled CPUs; roles may include CPU Oni. The leader sets capacity, role, map, time and CPU difficulty. Only human players must ready up and vote for a rematch. No late joining during a match.
 
-Deploy `server.py` to the existing Render service. Use the v13.2 PWA (WebSocket `/ws132`). Health: `TAG BATTLE v13.2 server ready`.
+Deploy `server.py` to the existing Render service. Use the v13.3 PWA (WebSocket `/ws133`). Health: `TAG BATTLE v13.3 server ready`.
 
 Each match uses a new separated spawn formation and varied CPU route choices.

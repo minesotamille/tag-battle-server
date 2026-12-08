@@ -1,4 +1,4 @@
-"""TAG BATTLE v13.2: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v13.3: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -20,19 +20,29 @@ BLUE='#37b9ff'; RED='#ff5564'
 def clamp(x,a,b): return max(a,min(b,x))
 def sign(x): return (x>0)-(x<0)
 def player(x,kind):
-    return dict(x=x,y=650,kind=kind,vy=0,ground=False,size=30,slow=0,boost=0,ghost=0,wrap=0,resize=0,stun=0,knock=0,knockTime=0,tele=0,slide=0,face=1 if x<550 else -1,dash=0,dashDir=1,anchorPull=0,anchorEnd=0,anchorX=0,anchorY=0,anchorShow=0,airJump=0,shield=0,shieldSlow=0,mushBuff=0,hallucination=0,tagGrace=0)
+    return dict(x=x,y=650,kind=kind,vy=0,ground=False,size=30,slow=0,boost=0,ghost=0,wrap=0,wrapPass=None,resize=0,stun=0,knock=0,knockTime=0,tele=0,slide=0,face=1 if x<550 else -1,dash=0,dashDir=1,anchorPull=0,anchorEnd=0,anchorX=0,anchorY=0,anchorShow=0,airJump=0,shield=0,shieldSlow=0,mushBuff=0,hallucination=0,tagGrace=0)
 def box(a): return (a['x']-a['size']/2,a['y']-a['size'],a['x']+a['size']/2,a['y'])
 def overlap(a,b): return a[0]<b[2] and a[2]>b[0] and a[1]<b[3] and a[3]>b[1]
 BARRICADES=[]
+def wall_key(p): return [p['l'],p['t'],p['w'],p['h']]
 def barricade_rects(a):
-    return [] if a.get('wrap') else [(p['l'],p['t'],p['w'],p['h']) for p in BARRICADES]
+    return [] if a.get('ghost',0)>0 else [tuple(wall_key(p)) for p in BARRICADES if wall_key(p)!=a.get('wrapPass')]
+def spend_wrap(a,ps,metric):
+    if not a.get('wrap') or a.get('ghost',0)>0 or a.get('wrapPass'): return
+    nearest=min(ps,key=metric,default=None)
+    if nearest is not None and math.isfinite(metric(nearest)) and any(tuple(wall_key(p))==tuple(nearest) for p in BARRICADES):
+        # A coincident natural platform still takes priority.
+        if not any(tuple(p)==tuple(nearest) for p in WALLS):
+            a['wrap']=0; a['wrapPass']=list(nearest)
+def finish_wrap(a):
+    if a.get('wrapPass') and not any(wall_key(p)==a['wrapPass'] and overlap(box(a),(p['l'],p['t'],p['r'],p['b'])) for p in BARRICADES): a['wrapPass']=None
 def mushroom_pass(a): return a.get('kind')=='oni' and a.get('mushBuff',0)>1e-8
 def solid_walls(a):
     base=[] if mushroom_pass(a) else WALLS
-    return base if not BARRICADES or a.get('wrap') else base+barricade_rects(a)
+    return base+barricade_rects(a) if BARRICADES else base
 def vertical_platforms(a):
     base=TOPS if a['vy']>=0 else [] if mushroom_pass(a) else BOTTOMS
-    if not BARRICADES or a.get('wrap'): return base
+    if not BARRICADES: return base
     return sorted(base+barricade_rects(a),key=(lambda p:p[1]) if a['vy']>=0 else (lambda p:p[1]+p[3]),reverse=a['vy']<0)
 def embedded_in_stage(a):
     return any(overlap(box(a),(l,t,l+w,t+h)) for l,t,w,h in solid_walls(a))
@@ -44,6 +54,7 @@ def can_tag(a,b):
     return min(x[2],y[2])-max(x[0],y[0])>e and min(x[3],y[3])-max(x[1],y[1])>e
 def center(a): return (a['x'],a['y']-a['size']/2)
 def distance(a,b): return math.hypot(a[0]-b[0],a[1]-b[1])
+def ghost_visible(a,b): return not a.get('ghost') or distance(center(a),center(b))<100
 def safe(a):
     h=a['size']/2; lo=20+h; hi=1100-lo; low=90+a['size']; high=680
     x=clamp(a['x'],lo,hi); y=clamp(a['y'],low,high)
@@ -88,6 +99,13 @@ def physics(a, direction, jump):
         if a['stun']: a['anchorPull']=0; a['anchorShow']=0
         else: travel=clamp(a['anchorEnd']-a['x'],-800*DT,800*DT); a['knock']=a['knockTime']=a['slide']=0
     a['x']+=travel
+    def horizontal_metric(p):
+        l,t,w,k=p
+        if not a['y']-a['size']<t+k or not a['y']>t: return math.inf
+        if travel>0 and oldx+h<=l+1 and a['x']+h>l: return max(0,l-oldx-h)
+        if travel<0 and oldx-h>=l+w-1 and a['x']-h<l+w: return max(0,oldx-h-l-w)
+        return math.inf
+    if travel: spend_wrap(a,solid_walls(a),horizontal_metric)
     for l,t,w,k in solid_walls(a):
         if travel and a['y']-a['size']<t+k and a['y']>t:
             if travel>0 and oldx+h<=l+1 and a['x']+h>l: a['x']=l-h; a['knock']=a['knockTime']=a['slide']=0
@@ -99,11 +117,19 @@ def physics(a, direction, jump):
     if (a['x']==margin and a['knock']<0) or (a['x']==1100-margin and a['knock']>0): a['knock']=a['knockTime']=a['slide']=0
     if a.get('anchorPull') and (abs(a['x']-a['anchorEnd'])<1e-6 or abs(a['x']-oldx-travel)>1e-6): a['anchorPull']=0; a['anchorShow']=min(a['anchorShow'],.12)
     old=a['y']; a['vy']=min(900,a['vy']+1350*DT); a['y']+=a['vy']*DT; a['ground']=False
+    def vertical_metric(p):
+        l,t,w,k=p
+        if not (a['x']+h>l and a['x']-h<l+w): return math.inf
+        if a['vy']>=0 and old<=t<a['y']: return max(0,t-old)
+        if a['vy']<0 and a['y']-a['size']<t+k<=old-a['size']: return max(0,old-a['size']-t-k)
+        return math.inf
+    spend_wrap(a,vertical_platforms(a),vertical_metric)
     for l,t,w,k in vertical_platforms(a):
         if not (a['x']+h>l and a['x']-h<l+w): continue
         if a['vy']>=0 and old<=t<=a['y']: a['y']=t; a['vy']=0; a['ground']=True; break
         if a['vy']<0 and a['y']-a['size']<=t+k<=old-a['size']: a['y']=t+k+a['size']; a['vy']=0; break
     if a['y']<90+a['size']: a['y']=90+a['size']; a['vy']=max(0,a['vy'])
+    finish_wrap(a)
     if embedded_in_stage(a): safe(a); a['tele']+=1
 
 # Same platform links as the offline CPU, compressed to keep a single deployable file.
@@ -161,7 +187,7 @@ def target_support(a):
     return min((i for i,(l,t,w,h) in enumerate(PLATFORMS) if i in ACTIVE_IDS and t>=a['y']-1 and a['x']+a['size']/2>l and a['x']-a['size']/2<l+w),key=lambda i:PLATFORMS[i][1],default=0)
 def clone_control(r):
     a=r['clone']; target=r['a']; ai=r['cloneAI']
-    if not target['ghost']: ai['last']=dict(target)
+    if ghost_visible(target,a): ai['last']=dict(target)
     else:
         target=ai.get('last',dict(a))
         if distance(center(a),center(target))<45:
@@ -198,7 +224,7 @@ def bot_control(r,slot):
     a=r['actors'][slot]; ai=r['botAI'][slot]; level=r['difficulty']; tick=r['ticks']; b=r['b']
     if a['stun'] or a['knockTime']: ai.pop('nav',None); return 0,False
     if a['kind']=='oni':
-        visible=[q for q in alive(r) if not q['ghost']]
+        visible=[q for q in alive(r) if ghost_visible(q,a)]
         if visible:
             target=min(visible,key=lambda q:distance(center(a),center(q)))
             if ai.get('target')!=target['slot']: ai['nav']=None; ai['target']=target['slot']
@@ -241,13 +267,37 @@ def bot_control(r,slot):
 
 def event(r,name): r['events'].append(name)
 def fx(r,x,y,radius,color): r['fx'].append(dict(x=x,y=y,r=radius,t=.5,color=color))
+def cancel_anchor(r,b):
+    b['anchorPull']=0; b['anchorShow']=0; r['anchorTarget']=None
+def reflect_anchor(r,a,b):
+    cancel_anchor(r,b); a['shield']=0; a['tagGrace']=.65
+    b['knock']=(sign(b['x']-a['x']) or -(b.get('face') or 1))*500; b['knockTime']=.4; b['vy']=-260; b['ground']=False
+    fx(r,*center(a),65,BLUE); r['fx'][-1]['ringOnly']=True; event(r,'shieldHit')
+def check_anchor(r,b):
+    if not b.get('anchorPull'): r['anchorTarget']=None; return
+    a=r['actors'].get(r.get('anchorTarget'))
+    if a and (a.get('caught') or a['size']<30): cancel_anchor(r,b); return
+    if a and a.get('shield'): reflect_anchor(r,a,b)
+def point_rect_dist(x,y,p):
+    l,t,rr,bb=p; return math.hypot(x-clamp(x,l,rr),y-clamp(y,t,bb))
+def impact_objects(r,a,b):
+    x,y=center(a)
+    for p in list(r['blockades']):
+        if point_rect_dist(x,y,(p['l'],p['t'],p['r'],p['b']))<=250:
+            r['blockades'].remove(p); r['fx'].append(dict(kind='wallBreak',x=(p['l']+p['r'])/2,y=clamp(y,p['t'],p['b']),top=p['t'],bottom=p['b'],width=p['w'],dir=sign((p['l']+p['r'])/2-x) or 1,t=.85)); event(r,'wallBreak')
+    r['mines']=[m for m in r['mines'] if point_rect_dist(x,y,m['rect'])>250]
+    if b.get('anchorShow',0)>0:
+        bx,by=center(b); dx=b['anchorX']-bx; dy=b['anchorY']-by; k=clamp(((x-bx)*dx+(y-by)*dy)/(dx*dx+dy*dy or 1),0,1)
+        if math.hypot(x-bx-k*dx,y-by-k*dy)<=250: cancel_anchor(r,b)
+    m=r.get('mushroom')
+    if m and math.hypot(m['x']-x,m['y']-12-y)<=250: m.update(vx=(sign(m['x']-x) or 1)*360,vy=-300,support=-1)
 def new_ability(r,n,a,b):
     q=a if n in ('DashThrough','DoubleJump','GuardianShield') else b
     if n=='DashThrough': q['dash']=.45; q['dashDir']=q.get('face') or 1; q['knock']=q['knockTime']=q['slide']=0
     elif n=='DoubleJump': q['airJump']=1
-    elif n=='GuardianShield': q['shield']=3; q['shieldSlow']=0
+    elif n=='GuardianShield': q['shield']=3; q['shieldSlow']=0; check_anchor(r,b)
     elif n=='Anchor':
-        d=q.get('face') or 1; y=q['y']-q['size']/2; h=q['size']/2; start=q['x']; hit=351; end=start+d*350
+        d=q.get('face') or 1; y=q['y']-q['size']/2; h=q['size']/2; start=q['x']; hit=351; end=start+d*350; chosen=None; r['anchorTarget']=None
         boundary=1080 if d>0 else 20; edge=(boundary-start)*d
         if edge<=350: hit=edge; end=boundary-d*h
         for l,t,w,k in solid_walls(q):
@@ -255,15 +305,16 @@ def new_ability(r,n,a,b):
             edge=l if d>0 else l+w; gap=(edge-start)*d
             if 0<=gap<hit and gap<=350: hit=gap; end=edge-d*h
         for target in alive(r):
-            if target['ghost']: continue
+            if target['size']<30 or not ghost_visible(target,q): continue
             l,t,rr,bb=box(target)
             if not t<=y<=bb: continue
             gap=((l if d>0 else rr)-start)*d
-            if 0<=gap<hit and gap<=350: hit=gap; end=target['x']
+            if 0<=gap<hit and gap<=350: hit=gap; end=target['x']; chosen=target
         q['anchorX']=start+d*min(hit,350); q['anchorY']=y; q['anchorEnd']=clamp(end,20+h,1080-h)
         q['anchorPull']=int(hit<=350 and abs(q['anchorEnd']-q['x'])>1e-6)
         q['anchorShow']=abs(q['anchorEnd']-q['x'])/800+.15 if q['anchorPull'] else .22
-        if q['anchorPull']: q['slide']=q['knock']=q['knockTime']=0
+        if q['anchorPull']: q['slide']=q['knock']=q['knockTime']=0; r['anchorTarget']=chosen.get('slot') if chosen else None
+        if chosen and chosen.get('shield'): reflect_anchor(r,chosen,q)
     elif n=='Blockade':
         for d in (q.get('face') or 1,-(q.get('face') or 1)):
             x=q['x']+d*(q['size']/2+24); t=max(90,q['y']-150); wall=dict(l=x-9,r=x+9,t=t,b=q['y'],w=18,h=q['y']-t,time=5)
@@ -287,7 +338,9 @@ def new_ability(r,n,a,b):
 
 def shield_contact(r,a,b):
     if not a.get('shield') or not can_tag(a,b): return False
-    d=sign(a['x']-b['x']) or 1; a['shield']=0; a['tagGrace']=.65
+    d=sign(a['x']-b['x']) or 1
+    if b['kind']=='oni': cancel_anchor(r,b)
+    a['shield']=0; a['tagGrace']=.65
     for q,dir in ((a,d),(b,-d)):
         q['knock']=dir*500; q['knockTime']=.4; q['vy']=-260; q['ground']=False
     fx(r,*center(a),65,BLUE); r['fx'][-1]['ringOnly']=True; event(r,'shieldHit'); return True
@@ -299,6 +352,21 @@ def new_effects(r):
     if not m: return
     m['time']-=DT
     if m['support'] in ACTIVE_IDS: m['y']=PLATFORMS[m['support']][1]
+    else:
+        old=m['y']; ox=m['x']; m['vx']=m.get('vx',0)*math.exp(-2*DT); m['x']=clamp(m['x']+m['vx']*DT,32,1068)
+        for l,t,w,h in solid_walls({}):
+            if m['y']-24<t+h and m['y']>t:
+                if ox+12<=l and m['x']+12>l: m['x']=l-12; m['vx']=0
+                elif ox-12>=l+w and m['x']-12<l+w: m['x']=l+w+12; m['vx']=0
+        m['vy']=m.get('vy',0)+1350*DT; m['y']+=m['vy']*DT
+        if m['vy']<0:
+            for l,t,w,h in sorted([*BOTTOMS,*barricade_rects({})],key=lambda p:p[1]+p[3],reverse=True):
+                if m['x']+12>l and m['x']-12<l+w and m['y']-24<=t+h<=old-24: m['y']=t+h+24; m['vy']=0; break
+        else:
+            for l,t,w,h in sorted([*TOPS,*barricade_rects({})],key=lambda p:p[1]):
+                if m['x']+12>l and m['x']-12<l+w and old<=t<=m['y']:
+                    m.update(y=t,vy=0,vx=0,support=next((i for i in ACTIVE_IDS if tuple(PLATFORMS[i])==(l,t,w,h)),-1)); break
+        m['y']=clamp(m['y'],114,680)
     hit=next((a for a in [*alive(r),r['b']] if overlap(box(a),(m['x']-12,m['y']-24,m['x']+12,m['y']))),None)
     if m['time']<=1e-8: r['mushroom']=None
     elif hit:
@@ -316,17 +384,19 @@ def activate_base(r,i):
     r['cd'][i]=CDMAX[i]; event(r,n)
     if new_ability(r,n,a,b): return True
     if n=='Ghost': a['ghost']=3
-    elif n=='Shrink': a['size']=15; a['resize']=3
+    elif n=='Shrink': a['size']=15; a['resize']=3; check_anchor(r,b)
     elif n=='Snowball':
         for d in (-1,1):
             r['entitySeq']=r.get('entitySeq',0)+1
             r['shots'].append(dict(id=r['entitySeq'],x=a['x'],y=a['y']-a['size']/2,d=d,t=1.3))
     elif n=='Swap':
+        cancel_anchor(r,b); a['wrapPass']=b['wrapPass']=None
         for k in ('x','y','vy'): a[k],b[k]=b[k],a[k]
         for q in (a,b): q['knock']=q['knockTime']=q['slide']=0; safe(q); q['tele']+=1
         r['cloneAI']['nav']=None
     elif n=='Wrap': a['wrap']=5
     elif n=='Impact':
+        impact_objects(r,a,b)
         for q in (b,r['clone']):
             if q and distance(center(a),center(q))<=250:
                 q['knock']=(sign(q['x']-a['x']) or (1 if q['x']<550 else -1))*600; q['knockTime']=.5; q['stun']=max(q['stun'],.5); q['vy']=-350; q['ground']=False
@@ -363,7 +433,7 @@ def update_effects(r):
         if not v: continue
         v['t']-=DT
         if v['t']>0: continue
-        if k=='recall': b['x']=v['x']; b['y']=v['y']; b['vy']=0; safe(b); b['tele']+=1; event(r,'return')
+        if k=='recall': cancel_anchor(r,b); b['wrapPass']=None; b['x']=v['x']; b['y']=v['y']; b['vy']=0; safe(b); b['tele']+=1; event(r,'return')
         else:
             for a in runners:
                 if distance(center(a),(v['x'],v['y']))<240: a['stun']=2
@@ -381,7 +451,7 @@ def update_effects(r):
         if snow_wall_hit(r,s,old,nearest): continue
         if hit is not None:
             if hit is r['clone']: r['clone']=None; r['cloneTime']=0
-            else: b['slow']=2
+            else: b['slow']=2; cancel_anchor(r,b)
             event(r,'snowHit')
         elif s['t']>0 and 20<s['x']<1080: shots.append(s)
     r['shots']=shots
@@ -396,7 +466,10 @@ def update_effects(r):
             if i>=0: y=PLATFORMS[i][1]; m['rect']=(l,y-10,rr,y)
         m['t']+=DT
         hit=next((a for a in runners if overlap(box(a),m['rect'])),None)
-        if hit: hit['slow']=2; event(r,'mineHit')
+        if hit:
+            hit['slow']=2
+            if hit.get('dash',0)>0: hit['dash']=0; hit['stun']=max(hit['stun'],.5)
+            event(r,'mineHit')
         else: mines.append(m)
     r['mines']=mines
     for f in r['fx']: f['t']-=DT
@@ -405,7 +478,7 @@ def update_effects(r):
         r['cloneTime']-=DT
         if r['cloneTime']<=0: r['clone']=None
         elif runners:
-            visible=[a for a in runners if not a['ghost']]
+            visible=[a for a in runners if ghost_visible(a,r['clone'])]
             target=min(visible,key=lambda a:distance(center(a),center(r['clone']))) if visible else next((a for a in runners if a['slot']==r['cloneAI'].get('target')),runners[0])
             if r['cloneAI'].get('target')!=target['slot']: r['cloneAI']={'target':target['slot']}
             r['a']=target; physics(r['clone'],*clone_control(r))
@@ -414,7 +487,8 @@ def update_effects(r):
         if can_tag(a,b) and not shield_contact(r,a,b):
             a['caught']=True; a['ghost']=0; event(r,'tag'); fx(r,*center(a),48,RED)
         elif r['clone'] and can_tag(a,r['clone']):
-            a['stun']=max(a['stun'],1.5); r['clone']=None; r['cloneTime']=0; fx(r,*center(a),45,RED); event(r,'cloneHit')
+            if not shield_contact(r,a,r['clone']): a['stun']=max(a['stun'],1.5)
+            r['clone']=None; r['cloneTime']=0; fx(r,*center(a),45,RED); event(r,'cloneHit')
     if not alive(r): r['winner']='ONI WINS!'
     elif r['ticks']>=r['limit']*60: r['winner']='RUNNER WINS!'
 
@@ -424,7 +498,7 @@ def room_send(r,obj): broadcast(list(r['clients'].values()),pack(obj))
 def state(r,slot):
     role=r['roles'][slot]; self_actor=r['actors'][slot]; oni=r['oni_slot']; runners=[a for a in r['actors'].values() if a['kind']=='runner']
     def masked(a):
-        if a.get('caught') or (role=='oni' and a['ghost'] and not r['winner']): return dict(kind='runner',hidden=True,caught=bool(a.get('caught')),size=a['size'],slot=a['slot'],bot=a.get('bot',False))
+        if a.get('caught') or (role=='oni' and not ghost_visible(a,r['b']) and not r['winner']): return dict(kind='runner',hidden=True,caught=bool(a.get('caught')),size=a['size'],slot=a['slot'],bot=a.get('bot',False))
         return a
     primary=self_actor if role=='runner' else runners[0]
     runner_slot=primary['slot']; names=r['ability_names'][runner_slot][:2]+r['ability_names'][oni][2:]; cd=r['cooldowns'][runner_slot][:2]+r['cooldowns'][oni][2:]
@@ -463,7 +537,7 @@ def begin(r,rematch=False):
     for a in actors.values(): a['y']=680; safe(a)
     for i,a in actors.items(): a['bot']=i not in r['clients']
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
-    r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None)
+    r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None,anchorTarget=None)
     for slot,ws in r['clients'].items(): broadcast([ws],pack(dict(type='start',code=r['code'],role=r['roles'][slot],state=state(r,slot))))
 def remove_room(r,reason):
     rooms.pop(r['code'],None); r['closed']=True
@@ -471,8 +545,8 @@ def remove_room(r,reason):
 
 async def handler(ws):
     path=ws.request.path.split('?')[0]
-    if path!='/ws132':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.2'); return
+    if path!='/ws133':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.3'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -552,6 +626,7 @@ async def tick_loop():
             if now<r['start']: continue
             set_map(r['active_map'],r['ticks']+1,(*alive(r),r['b'],r.get('clone')))
             BARRICADES=r['blockades']
+            check_anchor(r,r['b'])
             for slot,a in r['actors'].items():
                 r['cooldowns'][slot]=[max(0,c-DT) for c in r['cooldowns'][slot]]
                 if a.get('caught'): continue
@@ -573,11 +648,11 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws132'): return connection.respond(200,'TAG BATTLE v13.2 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws133'): return connection.respond(200,'TAG BATTLE v13.3 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v13.2 listening',flush=True)
+        print('TAG BATTLE v13.3 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
