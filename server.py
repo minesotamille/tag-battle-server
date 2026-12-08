@@ -1,10 +1,10 @@
-"""TAG BATTLE v18.3: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v18.4: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random, hashlib
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='18.3'
+VERSION='18.4'
 PROTOCOL=18
 import accounts, social
 from collections import defaultdict, deque
@@ -12,6 +12,8 @@ DB_READY=False
 DB_LIMIT=asyncio.Semaphore(4)
 AUTH_LIMITS={}
 SOCIAL_LIMITS={}
+PARTY_IDLE={}
+PARTY_MOVES={} # account -> (room code, instance, expiry)
 
 async def db_call(fn,*args):
     if not DB_READY: raise accounts.AccountError('db_unavailable')
@@ -66,6 +68,20 @@ async def account_handler(ws):
                 if not invite_room(r,uid): raise accounts.AccountError('room_unavailable')
                 info=dict(uid=uid,code=code,instance=r['instance'],free=r['capacity']-len(r['clients'])-len(r['reserved']),members=list(r['accounts'].values()))
             data=await db_call(social.request,m,info)
+            if action=='social_list':
+                uid=data.pop('_uid')
+                now=time.monotonic()
+                for i,t in list(PARTY_IDLE.items()):
+                    if now-t>30: PARTY_IDLE.pop(i,None)
+                for i,move in list(PARTY_MOVES.items()):
+                    if move[2]<now: PARTY_MOVES.pop(i,None)
+                if m.get('partyIdle') is True: PARTY_IDLE[uid]=now
+                else: PARTY_IDLE.pop(uid,None)
+                move=PARTY_MOVES.get(uid)
+                if move and m.get('partyIdle') is True:
+                    r=rooms.get(move[0]); p=data.get('party')
+                    if r and r['instance']==move[1] and uid in r.get('party_pending',{}) and p and p['leader']==r.get('party_leaders',{}).get(uid):
+                        data['partyMove']=dict(code=move[0],instance=move[1],mode=r['mode'])
             if action=='social_invite_accept':
                 r=rooms.get(data.get('code'))
                 if data.get('expired') or not invite_room(r,data.get('sender')) or r['instance']!=data['instance'] or data['uid'] in r['accounts'].values(): raise accounts.AccountError('room_unavailable')
@@ -773,6 +789,7 @@ def match_queue(r,notice=''):
 def match_select(r):
     # All four seats, including CPUs, have equal probability of being Oni.
     assign_roles(r,secrets.choice(slots(r)))
+    r['ranked']=len(r['clients'])==4 and not r['reserved']
     r['active_map']=secrets.choice(tuple(MAPS))
     r['loadouts']=[[secrets.randbelow(len(g)) for g in CHOICES] for _ in range(4)]
     r.update(phase='select',updated=time.monotonic(),deadline=time.monotonic()+MATCH_SELECT)
@@ -824,7 +841,10 @@ async def issue_session(r,slot,ws):
 
 def detach(r,slot,ws,voluntary=False):
     if r['closed'] or r['clients'].get(slot) is not ws: return
+    uid=r['accounts'].get(slot)
     r['clients'].pop(slot,None)
+    if voluntary and uid in r.get('party_leaders',{}) and r['phase'] in ('queue','select','recover','lobby'):
+        cancel_party(r,r['party_leaders'][uid]);return
     if voluntary:
         r['ratings'].pop(slot,None);r['tokens'].pop(slot,None); r['reserved'].pop(slot,None); r['accounts'].pop(slot,None); r.get('player_names',{}).pop(slot,None); r.get('player_skins',{}).pop(slot,None)
     else:
@@ -842,6 +862,13 @@ def detach(r,slot,ws,voluntary=False):
 def expire_reservations(r,now):
     expired=[i for i,t in r.get('reserved',{}).items() if t<=now]
     if not expired:return
+    if r['phase'] in ('queue','select','recover','lobby'):
+        leaders={r['party_leaders'][r['accounts'][i]] for i in expired if r['accounts'].get(i) in r.get('party_leaders',{})}
+        for leader in leaders:
+            cancel_party(r,leader)
+            if r['closed']:return
+        expired=[i for i in expired if i in r['reserved']]
+        if not expired:return
     for i in expired:
         r['ratings'].pop(i,None);r['reserved'].pop(i,None); r['tokens'].pop(i,None); r['accounts'].pop(i,None); r.get('player_names',{}).pop(i,None); r.get('player_skins',{}).pop(i,None)
     if not r['clients'] and not r['reserved']:
@@ -852,8 +879,27 @@ def expire_reservations(r,now):
         if r['phase']!='result': match_recover(r,'reservation_expired')
     else: lobby(r,'reservation_expired')
 
+def cancel_party(r,leader):
+    """Remove only the party whose coordinated entry failed; keep unrelated players."""
+    groups=r.get('party_leaders',{});members={uid for uid,host in groups.items() if host==leader}
+    for i,uid in list(r['accounts'].items()):
+        if uid not in members:continue
+        ws=r['clients'].pop(i,None)
+        if ws:broadcast([ws],pack(dict(type='ended',reason='party_cancelled')))
+        for field in ('ratings','tokens','reserved','accounts','player_names','player_skins'):r[field].pop(i,None)
+        r['ready'].discard(i);r['votes'].discard(i)
+        r.get('party_pending',{}).pop(uid,None);groups.pop(uid,None)
+        move=PARTY_MOVES.get(uid)
+        if move and move[:2]==(r['code'],r['instance']):PARTY_MOVES.pop(uid,None)
+    if not r['clients'] and not r['reserved']:remove_room(r,'empty');return
+    if r['leader'] not in r['clients'] and r['leader'] not in r['reserved']:r['leader']=next(iter(r['clients'] or r['reserved']))
+    if r['mode']=='match':match_recover(r,'party_cancelled')
+    else:lobby(r,'party_cancelled')
+
 def remove_room(r,reason):
     rooms.pop(r['code'],None); r['closed']=True
+    for uid,move in list(PARTY_MOVES.items()):
+        if move[:2]==(r['code'],r['instance']): PARTY_MOVES.pop(uid,None)
     room_send(r,dict(type='ended',reason=reason))
 
 # ---------------------------------------------------------------------------
@@ -913,19 +959,19 @@ async def handler(ws):
             typ=m.get('type')
             if typ=='ping':
                 await send(ws,dict(type='pong',id=m.get('id'))); continue
-            if typ in ('create','join','resume','match'):
+            if typ in ('create','join','resume','match','party_join'):
                 if m.get('protocol')!=PROTOCOL or m.get('version')!=VERSION:
                     await send(ws,dict(type='error',reason='version',version=VERSION)); await ws.close(1008,'Version mismatch'); break
                 compatible=True
             if not compatible: continue
             account=None
-            if typ in ('create','join','resume','match') and room is None:
+            if typ in ('create','join','resume','match','party_join') and room is None:
                 auth_token=m.get('accountToken')
                 if auth_token:
                     try:account=(await db_call(accounts.request,dict(action='profile',token=auth_token)))['profile']
                     except accounts.AccountError as e: await send(ws,dict(type='error',reason=str(e)));continue
                     except Exception: await send(ws,dict(type='error',reason='db_unavailable'));continue
-                if typ=='match' and not account:
+                if typ in ('match','party_join') and not account:
                     await send(ws,dict(type='error',reason='auth_required'));continue
                 if account:
                     m['name']=account['name'];m['skins']=account['equipped']
@@ -950,33 +996,73 @@ async def handler(ws):
                     else: match_recover(room,'resumed')
                 else: lobby(room,'resumed')
                 continue
-            if typ=='match' and room is None:
-                if any(account['id'] in r['accounts'].values() for r in rooms.values() if r.get('mode')=='match' and r['phase']!='result'):
-                    await send(ws,dict(type='error',reason='already_matching'));continue
-                ranked=m.get('ranked') is True
-                rating=(await db_call(accounts.request,dict(action='rating',token=auth_token)))['rating'] if ranked else 1000
-                # Check again after the DB await.
-                if any(account['id'] in r['accounts'].values() for r in rooms.values() if r.get('mode')=='match' and r['phase']!='result'):
-                    await send(ws,dict(type='error',reason='already_matching'));continue
-                target=next((r for r in rooms.values() if r.get('mode')=='match' and r.get('ranked',False)==ranked and (not ranked or all(abs(rating-v)<=400 for v in r['ratings'].values())) and r['phase']=='queue' and not r['reserved'] and len(r['clients'])<4 and now<r['deadline']),None)
-                if target is None:
-                    if len(rooms)>=MAX_ROOMS: await send(ws,dict(type='error',reason='busy')); continue
-                    room=create_room(ws,m,now,'match'); slot=0
-                else:
-                    room=target; slot=next(i for i in range(4) if i not in room['clients']); room['clients'][slot]=ws; room['player_names'][slot]=player_name(m.get('name'),slot); room['player_skins'][slot]=clean_skins(m.get('skins'))
-                room['accounts'][slot]=account['id'];room['ratings'][slot]=rating
+            if typ=='party_join' and room is None:
+                uid=account['id']; move=PARTY_MOVES.get(uid); target=rooms.get(move[0]) if move else None
+                if not target or target['closed'] or move[2]<=now or target['instance']!=m.get('inviteInstance') or target['code']!=m.get('code') or uid not in target.get('party_pending',{}):
+                    await send(ws,dict(type='error',reason='party_cancelled'));continue
+                # Re-check membership at admission, not just when the leader started.
+                try:entry=await db_call(social.party_entry,auth_token)
+                except accounts.AccountError as e:await send(ws,dict(type='error',reason=str(e)));continue
+                except Exception:await send(ws,dict(type='error',reason='db_unavailable'));continue
+                if entry['leader']!=target['party_leaders'].get(uid) or target['closed'] or uid not in target['party_pending']:
+                    await send(ws,dict(type='error',reason='party_cancelled'));continue
+                room=target;slot=room['party_pending'].pop(uid);PARTY_MOVES.pop(uid,None)
+                room['reserved'].pop(slot,None);room['clients'][slot]=ws
+                room['player_names'][slot]=account['name'];room['player_skins'][slot]=clean_skins(account['equipped'])
                 await issue_session(room,slot,ws)
-                if len(room['clients'])==4: match_select(room)
-                else: match_publish(room)
+                if room['closed']:continue
+                if room['mode']=='match':
+                    if not room['reserved'] and len(room['clients'])==4:match_select(room)
+                    else:
+                        if not room['reserved']:room['deadline']=time.monotonic()+MATCH_WAIT
+                        match_publish(room,'party_wait' if room['reserved'] else '')
+                else:lobby(room)
                 continue
-            if typ=='create' and room is None:
-                if len(rooms)>=MAX_ROOMS: await send(ws,dict(type='error',reason='busy')); continue
-                slot=0; room=create_room(ws,m,now); room['accounts'][slot]=account['id'] if account else None; await issue_session(room,slot,ws); publish(room); continue
-            if typ=='join' and room is None:
-                code=m.get('code'); target=rooms.get(code) if isinstance(code,str) else None
-                if not target or (m.get('inviteInstance') is not None and m.get('inviteInstance')!=target['instance']) or target.get('mode')=='match' or (account and account['id'] in target['accounts'].values()) or target['closed'] or target['phase']!='lobby' or len(target['clients'])+len(target['reserved'])>=target['capacity']:
-                    await send(ws,dict(type='error',reason='not_found')); continue
-                room=target; slot=next(i for i in range(4) if i not in room['clients'] and i not in room['reserved']); room['clients'][slot]=ws; room.setdefault('player_names',{})[slot]=player_name(m.get('name'),slot); room.setdefault('player_skins',{})[slot]=clean_skins(m.get('skins')); room['loadouts'][slot]=[0,0,0,0]; room['accounts'][slot]=account['id'] if account else None; await issue_session(room,slot,ws); lobby(room); continue
+            if typ in ('match','create','join') and room is None:
+                try:entry=await db_call(social.party_entry,auth_token) if account else dict(leader=None,members=[])
+                except accounts.AccountError as e:await send(ws,dict(type='error',reason=str(e)));continue
+                except Exception:await send(ws,dict(type='error',reason='db_unavailable'));continue
+                now=time.monotonic();uid=account['id'] if account else None
+                members=entry['members'];ids={p['id'] for p in members};others=[p for p in members if p['id']!=uid];size=max(1,len(members))
+                if entry['leader']!=uid:
+                    await send(ws,dict(type='error',reason='party_leader'));continue
+                if ids and any(ids.intersection(r['accounts'].values()) for r in rooms.values() if not r['closed'] and r['phase']!='result'):
+                    await send(ws,dict(type='error',reason='already_matching'));continue
+                if any(now-PARTY_IDLE.get(p['id'],-1e9)>20 for p in others):
+                    await send(ws,dict(type='error',reason='party_not_ready'));continue
+                ratings=[p['rating'] for p in members]
+                if typ=='match':
+                    target=next((r for r in rooms.values() if r['mode']=='match' and r['phase']=='queue' and not r['reserved'] and len(r['clients'])+size<=4 and now<r['deadline'] and (not r['ratings'] or max([*ratings,*r['ratings'].values()])-min([*ratings,*r['ratings'].values()])<=400)),None)
+                elif typ=='join':
+                    code=m.get('code');target=rooms.get(code) if isinstance(code,str) else None
+                    if not target or (m.get('inviteInstance') is not None and m.get('inviteInstance')!=target['instance']) or target['mode']!='room' or target['closed'] or target['phase']!='lobby' or len(target['clients'])+len(target['reserved'])+size>target['capacity']:
+                        await send(ws,dict(type='error',reason='not_found'));continue
+                else:target=None
+                if target is None:
+                    if len(rooms)>=MAX_ROOMS:await send(ws,dict(type='error',reason='busy'));continue
+                    m['ranked']=True;room=create_room(ws,m,now,'match' if typ=='match' else 'room');slot=0
+                    if typ=='create':room['capacity']=max(2,size)
+                else:
+                    room=target;slot=next(i for i in range(4) if i not in room['clients'] and i not in room['reserved']);room['clients'][slot]=ws
+                    room['player_names'][slot]=player_name(m.get('name'),slot);room['player_skins'][slot]=clean_skins(m.get('skins'));room['loadouts'][slot]=[0,0,0,0]
+                room['accounts'][slot]=uid
+                if typ=='match':room['ratings'][slot]=next(p['rating'] for p in members if p['id']==uid)
+                if others:
+                    pending=room.setdefault('party_pending',{});leaders=room.setdefault('party_leaders',{});leaders[uid]=uid
+                    for p in others:
+                        i=next(i for i in range(4) if i not in room['clients'] and i not in room['reserved']);pid=p['id'];pending[pid]=i;leaders[pid]=uid
+                        room['reserved'][i]=now+45;room['accounts'][i]=pid;room['player_names'][i]=p['name'];room['player_skins'][i]=clean_skins(p['equipped']);room['loadouts'][i]=[0,0,0,0]
+                        if typ=='match':room['ratings'][i]=p['rating']
+                        PARTY_MOVES[pid]=(room['code'],room['instance'],now+45)
+                    if typ=='match':room['deadline']=now+MATCH_WAIT
+                    for pid in ids:PARTY_IDLE.pop(pid,None)
+                await issue_session(room,slot,ws)
+                if room['closed']:continue
+                if typ=='match':
+                    if len(room['clients'])==4 and not room['reserved']:match_select(room)
+                    else:match_publish(room,'party_wait' if room['reserved'] else '')
+                else:lobby(room,'party_wait' if room['reserved'] else '')
+                continue
             if not room or room['closed'] or room['clients'].get(slot) is not ws: continue
             if typ=='leave': voluntary=True; break
             phase=room['phase']; leader=slot==room['leader']
@@ -1041,8 +1127,7 @@ async def tick_loop():
             if r.get('mode')=='match' and r['phase'] in ('queue','select','recover'):
                 if not r['reserved'] and r['clients'] and (r['phase']=='recover' or now>=r['deadline']):
                     if r['phase']=='queue':
-                        if r.get('ranked') and len(r['clients'])<4:match_queue(r,'rank_wait')
-                        else:match_select(r)
+                        match_select(r)
                     elif r['phase']=='select': begin(r)
                     else: match_queue(r)
                 continue

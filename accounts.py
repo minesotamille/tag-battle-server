@@ -189,5 +189,6 @@ def award(match_id,awards,records=None):
                     c.execute('INSERT INTO tb_profiles(account_id,rating) VALUES(%s,%s) ON CONFLICT(account_id) DO UPDATE SET rating=excluded.rating',(uid,old+delta))
             p=get_profile(c,uid)
             actual=c.execute('SELECT coins FROM tb_rewards WHERE match_id=%s AND account_id=%s',(match_id,uid)).fetchone()[0]
-            result[slot]=dict(id=match_id,coins=actual,balance=p['coins'],account=uid)
+            row=c.execute('SELECT delta,ranked FROM tb_match_history WHERE match_id=%s AND account_id=%s',(match_id,uid)).fetchone() if records else None
+            result[slot]=dict(id=match_id,coins=actual,balance=p['coins'],account=uid,rating=rating(c,uid),delta=row[0] if row else 0,rated=bool(row and row[1]))
     return result

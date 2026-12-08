@@ -56,7 +56,7 @@ def request(m,room=None):
         uid=accounts.auth(c,m.get('token'))
         if action=='social_list':
             c.execute('INSERT INTO tb_presence(account_id,seen) VALUES(%s,%s) ON CONFLICT(account_id) DO UPDATE SET seen=excluded.seen',(uid,now))
-            return list_state(c,uid,now)
+            return dict(list_state(c,uid,now),_uid=uid)
         if action.startswith('social_party_'):
             return party_request(c,uid,m,now,room)
         if action=='social_search':
@@ -178,3 +178,11 @@ def watch_identity(token,other):
     with accounts.connect() as c:
         uid=accounts.auth(c,token);_,_,rel=pair(c,uid,other);require_friend(rel)
         return uid
+
+
+def party_entry(token):
+    with accounts.connect() as c:
+        uid=accounts.auth(c,token)
+        p=party_info(c,uid)
+        ids=[i for (i,) in c.execute('SELECT account_id FROM tb_party_members WHERE party=%s ORDER BY account_id',(p[0],)).fetchall()] if p else [uid]
+        return dict(leader=p[1] if p else uid,members=[dict(accounts.get_profile(c,i),rating=accounts.rating(c,i)) for i in ids])
