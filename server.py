@@ -1,4 +1,4 @@
-"""TAG BATTLE v13.5: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v13.6: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -16,7 +16,7 @@ rooms={}; MAX_ROOMS=100
 
 CHOICES=[('Ghost','Shrink','Snowball','DashThrough','DoubleJump'),('Swap','Wrap','Impact','GuardianShield'),('Speed','Mine','Recall','Anchor','OniMushroom'),('Giant','Clone','Blast','Blockade')]
 CDMAX=[5,12,5,12]
-MINE_PLACE_CD=1; MINE_ARM_CD=3; MINE_RESET_CD=5; MINE_RADIUS=50
+MINE_PLACE_CD=1; MINE_ARM_CD=3; MINE_RESET_CD=5; MINE_CONTACT_CD=5; MINE_RADIUS=100
 BLUE='#37b9ff'; RED='#ff5564'
 def clamp(x,a,b): return max(a,min(b,x))
 def sign(x): return (x>0)-(x<0)
@@ -90,7 +90,7 @@ def physics(a, direction, jump):
             if abs(a['slide'])<4: a['slide']=0
             travel+=a['slide']*DT
         else: a['slide']=0; travel+=direction*speed*DT
-        if jump and not a['slow'] and (a['ground'] or a.get('airJump')):
+        if jump and (not a['slow'] or a['kind']=='runner') and (a['ground'] or a.get('airJump')):
             if not a['ground']: a['airJump']=0
             a['vy']=-650*(2 if mushroom_pass(a) else 1); a['ground']=False
     if a.get('dash',0)>0:
@@ -236,7 +236,7 @@ def bot_control(r,slot):
         d=distance(center(a),center(target)); names=r['ability_names'][slot]
         if visible and (tick+ai.get('skill_phase',0))%[45,24,12,6][level]==0:
             if names[2]=='Anchor': a['face']=sign(target['x']-a['x']) or a['face']
-            if (names[2]=='Speed' and d>65) or (names[2]=='Mine' and (any(point_rect_dist((m['rect'][0]+m['rect'][2])/2,(m['rect'][1]+m['rect'][3])/2,box(q))<=50 for m in r['mines'] for q in alive(r)) if len(r['mines'])==3 else d<240)) or (names[2]=='Recall' and d<250) or (names[2]=='Anchor' and d<350 and abs(a['y']-target['y'])<45) or names[2]=='OniMushroom': activate(r,slot,2)
+            if (names[2]=='Speed' and d>65) or (names[2]=='Mine' and (any(point_rect_dist((m['rect'][0]+m['rect'][2])/2,(m['rect'][1]+m['rect'][3])/2,box(q))<=MINE_RADIUS for m in r['mines'] for q in alive(r)) if len(r['mines'])==3 else d<240)) or (names[2]=='Recall' and d<250) or (names[2]=='Anchor' and d<350 and abs(a['y']-target['y'])<45) or names[2]=='OniMushroom': activate(r,slot,2)
             if names[3]=='Clone' or (names[3]=='Giant' and d<150) or (names[3]=='Blast' and d<180) or (names[3]=='Blockade' and d<180): activate(r,slot,3)
     else:
         d=distance(center(a),center(b)); names=r['ability_names'][slot]
@@ -384,8 +384,7 @@ def activate_base(r,i):
                 l,t,rr,bb=m['rect']; x=(l+rr)/2; y=(t+bb)/2
                 for q in alive(r):
                     if point_rect_dist(x,y,box(q))<=MINE_RADIUS:
-                        q['slow']=max(q.get('slow',0),2)
-                        if q.get('dash',0)>0: q['dash']=0; q['stun']=max(q['stun'],.5)
+                        q['slow']=max(q.get('slow',0),2); q['dash']=0
                 r['fx'].append(dict(kind='mineBlast',x=x,y=y,r=MINE_RADIUS,t=.5,color=RED,ringOnly=True))
             r['mines']=[]; r['mineCDMax']=MINE_RESET_CD; r['cd'][i]=MINE_RESET_CD; event(r,'mineDetonate'); return True
         rect=(b['x']-18,b['y']-10,b['x']+18,b['y'])
@@ -478,8 +477,10 @@ def update_effects(r):
         m['t']+=DT
         hit=next((a for a in runners if overlap(box(a),m['rect'])),None)
         if hit:
-            hit['slow']=2
-            if hit.get('dash',0)>0: hit['dash']=0; hit['stun']=max(hit['stun'],.5)
+            hit['slow']=max(hit.get('slow',0),2); hit['dash']=0
+            slot=r['oni_slot']
+            r['mineCDMax']=MINE_CONTACT_CD
+            r['cooldowns'][slot][2]=max(r['cooldowns'][slot][2],MINE_CONTACT_CD)
             event(r,'mineHit')
         else: mines.append(m)
     r['mines']=mines
@@ -556,8 +557,8 @@ def remove_room(r,reason):
 
 async def handler(ws):
     path=ws.request.path.split('?')[0]
-    if path!='/ws135':
-        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.5'); return
+    if path!='/ws136':
+        await send(ws,dict(type='error',reason='version')); await ws.close(1008,'Update to v13.6'); return
     room=None; slot=None; window=time.monotonic(); count=0
     try:
         async for raw in ws:
@@ -661,11 +662,11 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws135'): return connection.respond(200,'TAG BATTLE v13.5 server ready\n')
+    if request.path.split('?')[0] not in ('/ws','/ws92','/ws10','/ws101','/ws11','/ws12','/ws136'): return connection.respond(200,'TAG BATTLE v13.6 server ready\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v13.5 listening',flush=True)
+        print('TAG BATTLE v13.6 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
