@@ -1,10 +1,10 @@
-"""TAG BATTLE v14.0: server-authoritative movement and room matchmaking."""
+"""TAG BATTLE v14.1: server-authoritative movement and room matchmaking."""
 import asyncio, json, os, secrets, time, math, zlib, base64, random, hashlib
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='14.0'
+VERSION='14.1'
 PROTOCOL=14
 RECONNECT_SECONDS=60
 # Balance settings: edit here, not the simulation or display code.
@@ -61,6 +61,10 @@ BALANCE = {
     'blastStun': 2,
     'wallHeight': 150,
     'wallLife': 5,
+    # Result scoring (whole completed seconds and distance units).
+    'scoreSurvive': 1, 'scoreEscape': 200, 'scoreDistanceUnit': 100,
+    'scoreNearRadius': 300, 'scoreNear': 3,
+    'scoreCatch1': 300, 'scoreCatch2': 160, 'scoreCatch3': 120, 'scoreRemaining': 3,
 }
 RULESET_ID=hashlib.sha256(json.dumps(BALANCE,sort_keys=True).encode()).hexdigest()[:8]
 DT=1/60
@@ -594,7 +598,25 @@ def pack(obj): return json.dumps(obj,separators=(',',':'))
 async def send(ws,obj): await ws.send(pack(obj))
 def room_send(r,obj): broadcast(list(r['clients'].values()),pack(obj))
 def result_rows(r):
-    return [dict(slot=i,role=a['kind'],bot=a.get('bot',False),abilities=r['ability_names'][i][0:2] if a['kind']=='runner' else r['ability_names'][i][2:4],skill=v['skill'],ult=v['ult'],distance=round(v['distance']),caughtAt=v['caughtAt']) for i,v in sorted(r.get('stats',{}).items()) for a in [r['actors'][i]]]
+    elapsed=min(r['ticks']/60,r['limit'])
+    runners=[i for i,a in r['actors'].items() if a['kind']=='runner']
+    survived={i:min(elapsed,r['stats'][i]['caughtAt']) if r['stats'][i]['caughtAt'] is not None else elapsed for i in runners}
+    caught=sum(r['stats'][i]['caughtAt'] is not None for i in runners)
+    rows=[]
+    for i,v in sorted(r['stats'].items()):
+        a=r['actors'][i]; runner=a['kind']=='runner'; escaped=runner and v['caughtAt'] is None and r['winner']=='RUNNER WINS!'
+        move=math.floor((v['distance']+1e-7)/BALANCE['scoreDistanceUnit'])
+        if runner:
+            duration=survived[i]
+            points=move+math.floor(duration+1e-7)*BALANCE['scoreSurvive']+int(escaped)*BALANCE['scoreEscape']+min(v['nearTicks'],round(duration*60))//60*BALANCE['scoreNear']
+            # Survival time determines rank; equal times share a rank. Surviving beats a final-tick capture.
+            rank=1+sum((r['stats'][j]['caughtAt'] is None,survived[j])>(v['caughtAt'] is None,duration) for j in runners)
+        else:
+            duration=None; rank=None
+            points=move+caught*BALANCE['scoreCatch'+str(len(runners))]
+            if r['winner']=='ONI WINS!' and caught==len(runners): points+=math.floor(max(0,r['limit']-elapsed)+1e-7)*BALANCE['scoreRemaining']
+        rows.append(dict(slot=i,role=a['kind'],bot=a.get('bot',False),skill=v['skill'],ult=v['ult'],caughtAt=v['caughtAt'],survival=duration,escaped=escaped,rank=rank,points=points,caught=caught if not runner else None))
+    return rows
 
 def state(r,slot):
     role=r['roles'][slot]; self_actor=r['actors'][slot]; oni=r['oni_slot']; runners=[a for a in r['actors'].values() if a['kind']=='runner']
@@ -639,7 +661,7 @@ def begin(r,rematch=False):
     for i,a in actors.items(): a['bot']=i not in r['clients']
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
     r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],mineCDMax=5,fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None,anchorTarget=None)
-    r['stats']={i:dict(skill=0,ult=0,distance=0,caughtAt=None) for i in actors}
+    r['stats']={i:dict(skill=0,ult=0,distance=0,caughtAt=None,nearTicks=0) for i in actors}
     for slot,ws in r['clients'].items(): broadcast([ws],pack(dict(type='start',code=r['code'],role=r['roles'][slot],state=state(r,slot))))
 # Connection lifecycle. A dropped match returns to the same lobby, not to a new room.
 async def issue_session(r,slot,ws):
@@ -793,7 +815,12 @@ async def tick_loop():
                 physics(a,inp['move'],inp['jump']); inp['jump']=False; inp['ack']=inp['seq']
                 if a['tele']==tele: r['stats'][slot]['distance']+=math.hypot(a['x']-ox,a['y']-oy)
                 if was_shield>0 and a['shield']==0 and a['shieldSlow']==BALANCE['shieldPenalty']: event(r,'shieldExpire')
-            r['ticks']+=1; update_effects(r)
+            r['ticks']+=1
+            # Sample actual positions, including the final active tick before capture.
+            for a in alive(r):
+                if distance(center(a),center(r['b']))<=BALANCE['scoreNearRadius']:
+                    r['stats'][a['slot']]['nearTicks']+=1
+            update_effects(r)
             if now-r['start']>3600: remove_room(r,'expired'); continue
             if r['winner']: r['phase']='result'; r['updated']=now
             if r['ticks']%2==0 or r['winner']: send_state(r)
@@ -806,7 +833,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=2048,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v14.0 listening',flush=True)
+        print('TAG BATTLE v14.1 listening',flush=True)
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
