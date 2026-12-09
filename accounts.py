@@ -21,6 +21,14 @@ SCHEMA += (
  "CREATE INDEX IF NOT EXISTS tb_replay_members_account ON tb_replay_members(account_id)",
  "CREATE TABLE IF NOT EXISTS tb_replay_views (account_id TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, request_id TEXT NOT NULL, replay_id TEXT NOT NULL REFERENCES tb_replays(id) ON DELETE CASCADE, PRIMARY KEY(account_id,request_id))",
 )
+SCHEMA += (
+ "CREATE TABLE IF NOT EXISTS tb_match_snapshots211 (id TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, played BIGINT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(id,account_id))",
+ "CREATE INDEX IF NOT EXISTS tb_snapshots211_user ON tb_match_snapshots211(account_id,played)",
+ "CREATE INDEX IF NOT EXISTS tb_replay_views211_lookup ON tb_replay_views(account_id,replay_id)",
+ "CREATE INDEX IF NOT EXISTS tb_replay_views211_replay ON tb_replay_views(replay_id)",
+ "CREATE TABLE IF NOT EXISTS tb_replay_rights211 (account_id TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, replay_id TEXT NOT NULL REFERENCES tb_replays(id) ON DELETE CASCADE, expires BIGINT NOT NULL, PRIMARY KEY(account_id,replay_id))",
+ "CREATE INDEX IF NOT EXISTS tb_replay_rights211_expiry ON tb_replay_rights211(replay_id,expires)",
+)
 class AccountError(Exception): pass
 
 def connect():
@@ -32,6 +40,8 @@ def connect():
 def init():
     with connect() as c:
         for sql in SCHEMA: c.execute(sql)
+        # Historical purchases have no timestamp. Grant one 30-day window on migration, never extend it on restart.
+        c.execute('INSERT INTO tb_replay_rights211(account_id,replay_id,expires) SELECT DISTINCT account_id,replay_id,%s FROM tb_replay_views WHERE 1=1 ON CONFLICT DO NOTHING',(int(time.time())+REPLAY_PURCHASE_RETENTION,))
         # Backfill once, without modifying account IDs, balances, sessions or ownership.
         for uid,n in c.execute('SELECT id,name FROM tb_accounts ORDER BY id').fetchall():
             if c.execute('SELECT key FROM tb_usernames WHERE account_id=%s',(uid,)).fetchone(): continue
@@ -90,8 +100,8 @@ def public_profile(c,uid):
     row=c.execute('SELECT icon,title,bio,rating FROM tb_profiles WHERE account_id=%s',(uid,)).fetchone() or ('nige','','',1000)
     games,wins=c.execute('SELECT COUNT(*),COALESCE(SUM(won),0) FROM tb_match_history WHERE account_id=%s',(uid,)).fetchone()
     ranked=c.execute('SELECT COUNT(*) FROM tb_match_history WHERE account_id=%s AND ranked=1',(uid,)).fetchone()[0]
-    rows=c.execute('SELECT played,role,won,points,ranked,delta,map FROM tb_match_history WHERE account_id=%s ORDER BY played DESC,match_id DESC LIMIT 20',(uid,)).fetchall()
-    return dict(id=uid,name=p['name'],icon=row[0],title=row[1],bio=row[2],rating=row[3],games=games,wins=wins,ranked=ranked,history=[dict(zip(('played','role','won','points','ranked','delta','map'),r)) for r in rows])
+    rows=c.execute('SELECT played,role,won,points,ranked,delta,map,match_id FROM tb_match_history WHERE account_id=%s ORDER BY played DESC,match_id DESC LIMIT 20',(uid,)).fetchall()
+    return dict(id=uid,name=p['name'],icon=row[0],title=row[1],bio=row[2],rating=row[3],games=games,wins=wins,ranked=ranked,history=[dict(zip(('played','role','won','points','ranked','delta','map','match_id'),r)) for r in rows])
 
 def save_public(c,uid,m):
     icon=m.get('icon');title=m.get('title');bio=m.get('bio')
@@ -207,6 +217,7 @@ def request(m):
         if action=='claim_progression':return claim_progression(c,uid,m)
         if action=='claim_all':return claim_progression(c,uid,m,True)
         if action=='replay_list':return dict(replays=replay_list(c,uid))
+        if action=='history211':return dict(history=history211(c,uid))
         if action=='replay_view':return replay_view(c,uid,m)
         if action=='leaderboard':return dict(leaderboard=leaderboard(c,uid,m))
         if action=='rating':return dict(rating=rating(c,uid))
@@ -305,7 +316,9 @@ def claim_progression(c,uid,m,all_ready=False):
     get_profile(c,uid,lock=True)
     now=int(time.time()); data=progression(c,uid,now)
     if all_ready:
-        items=[x for x in data['items'] if not x['claimed'] and x['progress']>=x['goal']]
+        groups=m.get('groups');allowed={'daily','weekly','login','achievement'}
+        if groups is not None and (not isinstance(groups,list) or not all(isinstance(g,str) and g in allowed for g in groups)):raise AccountError('bad_request')
+        items=[x for x in data['items'] if not x['claimed'] and x['progress']>=x['goal'] and (groups is None or x['group'] in groups)]
     else:
         item=next((x for x in data['items'] if x['key']==m.get('key') and x['period']==m.get('period')),None)
         if not item:raise AccountError('reward_period')
@@ -319,34 +332,94 @@ def claim_progression(c,uid,m,all_ready=False):
 
 REPLAY_COST=200
 REPLAY_RETENTION=7*86400
+REPLAY_PURCHASE_RETENTION=30*86400
+
+def cleanup_replays211(c,now):
+    # Lock candidates, then recheck rights in a new statement to serialize against purchases.
+    rows=c.execute("SELECT id FROM tb_replays WHERE played<=%s AND NOT EXISTS(SELECT 1 FROM tb_replay_rights211 e WHERE e.replay_id=tb_replays.id AND e.expires>%s) ORDER BY played LIMIT 30 FOR UPDATE",(now-REPLAY_RETENTION,now)).fetchall()
+    for (rid,) in rows:
+        # Preserve old room history too, even when v20.10 only saved a recording.
+        missing=c.execute('SELECT account_id FROM tb_replay_members m WHERE replay_id=%s AND NOT EXISTS(SELECT 1 FROM tb_match_snapshots211 s WHERE s.id=m.replay_id AND s.account_id=m.account_id)',(rid,)).fetchall()
+        if missing:
+            old=c.execute('SELECT played,mode,frames FROM tb_replays WHERE id=%s',(rid,)).fetchone()
+            try:
+                frames=decode_replay211(old[2]);actors=frames[0].get('actors',[]) if frames else []
+                participants=[{k:a[k] for k in ('slot','name','skin','character','kind') if k in a} for a in actors]
+            except (ValueError,TypeError,KeyError,zlib.error):participants=[]
+            payload=json.dumps(dict(participants=participants,won=None,mode=old[1]),ensure_ascii=False)
+            for (uid,) in missing:
+                c.execute('INSERT INTO tb_match_snapshots211(id,account_id,played,payload) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING',(rid,uid,old[0],payload))
+        c.execute("DELETE FROM tb_replays WHERE id=%s AND played<=%s AND NOT EXISTS(SELECT 1 FROM tb_replay_rights211 e WHERE e.replay_id=tb_replays.id AND e.expires>%s)",(rid,now-REPLAY_RETENTION,now))
+
+def cleanup_replays():
+    with connect() as c:cleanup_replays211(c,int(time.time()))
 
 def save_replay(data):
     frames=json.dumps(data['frames'],separators=(',',':'),ensure_ascii=False)
-    if len(frames.encode())>4_000_000 or not data['members'] or not data['frames']:return
+    if not data['members']:return
+    keep_frames=bool(data['frames']) and len(frames.encode())<=4_000_000
     frames='z:'+base64.b64encode(zlib.compress(frames.encode(),6)).decode('ascii')
     with connect() as c:
-        c.execute('DELETE FROM tb_replays WHERE played<%s',(int(time.time())-REPLAY_RETENTION,))
-        c.execute('INSERT INTO tb_replays(id,played,map,mode,duration,winner,frames) VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING',(data['id'],data['played'],data['map'],data['mode'],data['duration'],data['winner'],frames))
+        if keep_frames:c.execute('INSERT INTO tb_replays(id,played,map,mode,duration,winner,frames) VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING',(data['id'],data['played'],data['map'],data['mode'],data['duration'],data['winner'],frames))
         for uid in sorted(set(data['members'])):
-            c.execute('INSERT INTO tb_replay_members(replay_id,account_id) SELECT %s,id FROM tb_accounts WHERE id=%s ON CONFLICT DO NOTHING',(data['id'],uid))
+            if keep_frames:c.execute('INSERT INTO tb_replay_members(replay_id,account_id) SELECT %s,id FROM tb_accounts WHERE id=%s ON CONFLICT DO NOTHING',(data['id'],uid))
+            if uid in data.get('results',{}):
+                payload=dict(participants=data.get('participants',[]),won=data['results'][uid],mode=data['mode'])
+                c.execute('INSERT INTO tb_match_snapshots211(id,account_id,played,payload) SELECT %s,id,%s,%s FROM tb_accounts WHERE id=%s ON CONFLICT DO NOTHING',(data['id'],data['played'],json.dumps(payload,ensure_ascii=False),uid))
 
 def replay_list(c,uid):
-    rows=c.execute('SELECT r.id,r.played,r.map,r.mode,r.duration,r.winner FROM tb_replays r JOIN tb_replay_members m ON m.replay_id=r.id WHERE m.account_id=%s AND r.played>=%s ORDER BY r.played DESC,r.id LIMIT 20',(uid,int(time.time())-REPLAY_RETENTION)).fetchall()
-    return [dict(zip(('id','played','map','mode','duration','winner'),r)) for r in rows]
+    now=int(time.time())
+    rows=c.execute("""SELECT r.id,r.played,r.map,r.mode,r.duration,r.winner,
+      CASE WHEN e.expires>%s THEN 1 ELSE 0 END AS purchased,
+      CASE WHEN e.expires>%s THEN e.expires ELSE r.played+%s END AS expires
+      FROM tb_replays r JOIN tb_replay_members m ON m.replay_id=r.id
+      LEFT JOIN tb_replay_rights211 e ON e.account_id=m.account_id AND e.replay_id=r.id
+      WHERE m.account_id=%s AND (r.played>%s OR e.expires>%s) ORDER BY r.played DESC,r.id""",(now,now,REPLAY_RETENTION,uid,now-REPLAY_RETENTION,now)).fetchall()
+    return [dict(zip(('id','played','map','mode','duration','winner','purchased','expires'),r)) for i,r in enumerate(rows) if i<20 or r[-2]]
+
+def decode_replay211(s):
+    return json.loads(zlib.decompress(base64.b64decode(s[2:])) if s.startswith('z:') else s)
+
+def history211(c,uid):
+    replays={r['id']:r for r in replay_list(c,uid)}
+    snapshots=c.execute('SELECT id,played,payload FROM tb_match_snapshots211 WHERE account_id=%s ORDER BY played DESC,id LIMIT 20',(uid,)).fetchall()
+    by_id={rid:dict(id=rid,played=played,**json.loads(payload)) for rid,played,payload in snapshots}
+    for rid,r in replays.items():
+        if rid not in by_id:
+            snap=c.execute('SELECT payload FROM tb_match_snapshots211 WHERE id=%s AND account_id=%s',(rid,uid)).fetchone()
+            if snap: by_id[rid]=dict(id=rid,played=r['played'],**json.loads(snap[0]))
+            else:
+                # Old recordings may still contain the actual appearance, but not reliable account-slot mapping.
+                raw=c.execute('SELECT frames FROM tb_replays WHERE id=%s',(rid,)).fetchone()
+                frames=decode_replay211(raw[0]) if raw else []
+                actors=frames[0].get('actors',[]) if frames else []
+                by_id[rid]=dict(id=rid,played=r['played'],mode=r['mode'],won=None,participants=[{k:a[k] for k in ('slot','name','skin','character','kind') if k in a} for a in actors])
+        by_id[rid]['replay']=r
+    for rid,played,won in c.execute('SELECT match_id,played,won FROM tb_match_history WHERE account_id=%s ORDER BY played DESC,match_id LIMIT 20',(uid,)).fetchall():
+        if rid in by_id:by_id[rid]['won']=bool(won)
+        else:by_id[rid]=dict(id=rid,played=played,won=bool(won),participants=[],mode='match')
+    result=sorted(by_id.values(),key=lambda r:(r['played'],r['id']),reverse=True)
+    return [r for i,r in enumerate(result) if i<20 or r.get('replay',{}).get('purchased')]
 
 def replay_view(c,uid,m):
     rid=m.get('id'); nonce=m.get('request_id')
     if not isinstance(rid,str) or not re.fullmatch(r'[a-f0-9]{32}',rid) or not isinstance(nonce,str) or not re.fullmatch(r'[a-f0-9]{32}',nonce):raise AccountError('bad_request')
     p=get_profile(c,uid,lock=True)
-    row=c.execute('SELECT r.map,r.duration,r.winner,r.frames FROM tb_replays r JOIN tb_replay_members m ON m.replay_id=r.id WHERE r.id=%s AND m.account_id=%s AND r.played>=%s',(rid,uid,int(time.time())-REPLAY_RETENTION)).fetchone()
+    row=c.execute('SELECT r.map,r.duration,r.winner,r.frames,r.played FROM tb_replays r JOIN tb_replay_members m ON m.replay_id=r.id WHERE r.id=%s AND m.account_id=%s FOR UPDATE',(rid,uid)).fetchone()
     if not row:raise AccountError('replay_unavailable')
+    now=int(time.time())
+    entitlement=c.execute('SELECT expires FROM tb_replay_rights211 WHERE account_id=%s AND replay_id=%s',(uid,rid)).fetchone()
+    purchased=bool(entitlement and entitlement[0]>now)
+    if not purchased and row[4]+REPLAY_RETENTION<=now:raise AccountError('replay_unavailable')
     old=c.execute('SELECT replay_id FROM tb_replay_views WHERE account_id=%s AND request_id=%s',(uid,nonce)).fetchone()
     if old and old[0]!=rid:raise AccountError('bad_request')
-    if not old:
+    expires=entitlement[0] if purchased else now+REPLAY_PURCHASE_RETENTION
+    if not purchased:
         if p['coins']<REPLAY_COST:raise AccountError('coins')
         c.execute('INSERT INTO tb_replay_views(account_id,request_id,replay_id) VALUES(%s,%s,%s)',(uid,nonce,rid))
+        c.execute('INSERT INTO tb_replay_rights211(account_id,replay_id,expires) VALUES(%s,%s,%s) ON CONFLICT(account_id,replay_id) DO UPDATE SET expires=excluded.expires',(uid,rid,expires))
         c.execute('UPDATE tb_accounts SET coins=coins-%s WHERE id=%s',(REPLAY_COST,uid))
-    return dict(profile=get_profile(c,uid),replay=dict(id=rid,map=row[0],duration=row[1],winner=row[2],frames=json.loads(zlib.decompress(base64.b64decode(row[3][2:])) if row[3].startswith('z:') else row[3])),paid=0 if old else REPLAY_COST)
+    return dict(profile=get_profile(c,uid),replay=dict(id=rid,map=row[0],duration=row[1],winner=row[2],frames=decode_replay211(row[3])),paid=0 if purchased else REPLAY_COST,expires=expires)
 
 def leaderboard(c,uid,m):
     metric=m.get('metric','rating');scope=m.get('scope','all')

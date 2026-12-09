@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.10' # new room rules and live resume semantics
-RELEASE='20.10'
+VERSION='20.11' # new room rules and live resume semantics
+RELEASE='20.11'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -50,7 +50,7 @@ async def db_init_loop():
 def account_rate(ws,m):
     now=time.monotonic(); action=m.get('action'); sensitive=action in ('register','login','recover')
     if not sensitive:
-        if action not in ('claim_all','claim_progression','replay_list','replay_view','save_public','buy','equip','character_buy','character_equip','character_upgrade','character_skin'):return True
+        if action not in ('claim_all','claim_progression','replay_list','replay_view','history211','save_public','buy','equip','character_buy','character_equip','character_upgrade','character_skin'):return True
         token=m.get('token')
         if not accounts.valid_token(token):return False
         key=('action',accounts.digest(token));q=AUTH_LIMITS.setdefault(key,deque())
@@ -1157,7 +1157,7 @@ def begin(r,rematch=False):
         for i in slots(r):
             if i not in r['clients']: r['loadouts'][i]=[secrets.randbelow(len(group)) for group in CHOICES]
     r['skill_mode']='none';r['cd_scale']=1
-    r['replay_id']=secrets.token_hex(16);r['replay_frames']=[];r['replay_events']=[];r['replay_members']=[uid for uid in r['accounts'].values() if uid];r['departed']=set()
+    r['replay_id']=r['match_id'] if r.get('mode')=='match' else secrets.token_hex(16);r['replay_accounts211']=dict(r['accounts']);r['replay_frames']=[];r['replay_events']=[];r['replay_members']=[uid for uid in r['accounts'].values() if uid];r['departed']=set()
     set_map(r['active_map'])
     oni=next(i for i in slots(r) if r['roles'][i]=='oni'); runners=[i for i in slots(r) if i!=oni]
     # Give each match a new formation while keeping initial enemies apart.
@@ -1172,6 +1172,7 @@ def begin(r,rematch=False):
         a['bot']=i not in r['clients']
         a.update(**room_class(r,i),energy=1.,extraJump=1,rescues=0,rescueProgress=0.,eliminated=False)
         a['skin']=room_skin205(r,i)[a['kind']]
+    r['replay_participants211']=[dict(slot=i,name=('CPU '+str(i+1) if a.get('bot') else r.get('player_names',{}).get(i,player_name('',i))),kind=a['kind'],skin=a['skin'],character=a['character']) for i,a in sorted(actors.items())]
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
     r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],mineCDMax=5,fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None,anchorTarget=None)
     r.update(crystals=[],crystalBank=0,eliminatedOrder=[]);spawn_crystals204(r)
@@ -1551,7 +1552,7 @@ async def tick_loop():
                 frame=watch_frame(r);frame['events']=r['replay_events'][:32];r['replay_events']=[];r['replay_frames'].append(json.loads(pack(frame)))
             if r['winner']:
                 if r['replay_frames']:
-                    data=dict(id=r['replay_id'],played=int(time.time()),map=r['active_map'],mode=r['mode'],duration=round(r['ticks']/60),winner=r['winner'],frames=r['replay_frames'],members=r['replay_members'])
+                    data=dict(id=r['replay_id'],played=int(time.time()),map=r['active_map'],mode=r['mode'],duration=round(r['ticks']/60),winner=r['winner'],frames=r['replay_frames'],members=r['replay_members'],participants=r['replay_participants211'],results={uid:bool(v['slot'] not in r['departed'] and v['slot'] in r['clients'] and (v['escaped'] if v['role']=='runner' else r['winner']=='ONI WINS!')) for v in result_rows(r) if (uid:=r['replay_accounts211'].get(v['slot']))})
                     asyncio.create_task(persist_replay(data))
                 r['phase']='result'; r['updated']=now
                 if r.get('mode')=='match':
@@ -1569,10 +1570,18 @@ async def tick_loop():
 def health(connection,request):
     if not request.path.split('?')[0].startswith('/ws'): return connection.respond(200,f'TAG BATTLE v{RELEASE} server ready | protocol {PROTOCOL} | rules {RULESET_ID} | database {"ready" if DB_READY else "unavailable"}\n')
 
+async def replay_cleanup_loop211():
+    while True:
+        if DB_READY:
+            try:await db_call(accounts.cleanup_replays)
+            except Exception as e:print('Replay cleanup:',type(e).__name__,flush=True)
+        await asyncio.sleep(300)
+
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.10 listening',flush=True)
+        print('TAG BATTLE v20.11 listening',flush=True)
         asyncio.create_task(db_init_loop())
+        asyncio.create_task(replay_cleanup_loop211())
         await tick_loop()
 
 if __name__=='__main__': asyncio.run(main())
