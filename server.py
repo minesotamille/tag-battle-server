@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.1' # new room rules and live resume semantics
-RELEASE='20.1'
+VERSION='20.2' # new room rules and live resume semantics
+RELEASE='20.2'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -305,9 +305,14 @@ def physics(a, direction, jump, hold=False):
     special=k in ('cyan','green') and (hold or jump)
     if a['ground']:
         if k in ('cyan','green') and not special:
-            a['energy']=min(1.,a.get('energy',1.)+DT*((1/4.5) if k=='cyan' else (1/3.0)))
+            a['energy']=min(1.,a.get('energy',1.)+DT/3.0)
         if k=='orange':a['extraJump']=1
     mult=class_speed(a,direction)
+    # Purple ignores external status modifiers; capture/rescue protection is a rule, not a status.
+    if k=='purple':
+        for effect in ('slow','boost','ghost','wrap','resize','stun','shield','shieldSlow','mushBuff','hallucination','knock','knockTime','dash','anchorPull','anchorShow','airJump','slide'):
+            a[effect]=0
+        a['wrapPass']=None
     was_shield=a.get('shield',0)
     for timer in ('slow','boost','ghost','wrap','resize','stun','shield','shieldSlow','mushBuff','hallucination','tagGrace','anchorShow'): a[timer]=max(0,a.get(timer,0)-DT)
     if was_shield>0 and a['shield']<=1e-8: a['shield']=0; a['shieldSlow']=BALANCE['shieldPenalty']
@@ -892,9 +897,15 @@ def lobby(r,notice=''):
     if not any(r['roles'][i]=='oni' for i in slots(r)): assign_roles(r,r['leader'])
     r.update(phase='lobby',ready=set(),votes=set(),updated=time.monotonic(),revision=r['revision']+1)
     publish(r,notice)
+def room_class(r,i):
+    info=r.get('player_classes',{}).get(i,{}) if i in r['clients'] or i in r.get('reserved',{}) else {}
+    owned=info.get('owned',{'blue':{'level':1}})
+    k=info.get('selected','blue')
+    if k not in accounts.CLASSES or k not in owned: k='blue'
+    return dict(character=k,level=max(1,min(10,owned.get(k,{}).get('level',1))))
 def publish(r,notice=''):
     for slot,ws in r['clients'].items():
-        broadcast([ws],pack(dict(type='lobby',skillMode=r.get('skill_mode','all'),cdScale=r.get('cd_scale',1),watchable=r.get('watchable',False),code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),playerNames=r.get('player_names',{}),playerSkins=r.get('player_skins',{}),reserved=list(r.get('reserved',{})),slots=slots(r),difficulty=r['difficulty'],roles=r['roles'],random=r['random'],limit=r['limit'],map=r.get('map','classic'),capacity=r['capacity'],ready=slot in r['ready'],readyPlayers=list(r['ready']),allReady=not r.get('reserved') and all(i in r['ready'] for i in r['clients'] if i!=r['leader']),revision=r['revision'],notice=notice,loadout=r['loadouts'][slot])))
+        broadcast([ws],pack(dict(type='lobby',playerClasses={i:room_class(r,i) for i in slots(r)},skillMode=r.get('skill_mode','all'),cdScale=r.get('cd_scale',1),watchable=r.get('watchable',False),code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),playerNames=r.get('player_names',{}),playerSkins=r.get('player_skins',{}),reserved=list(r.get('reserved',{})),slots=slots(r),difficulty=r['difficulty'],roles=r['roles'],random=r['random'],limit=r['limit'],map=r.get('map','classic'),capacity=r['capacity'],ready=slot in r['ready'],readyPlayers=list(r['ready']),allReady=not r.get('reserved') and all(i in r['ready'] for i in r['clients'] if i!=r['leader']),revision=r['revision'],notice=notice,loadout=r['loadouts'][slot])))
 def begin(r,rematch=False):
     if r.get('mode')=='match':
         r['match_id']=secrets.token_hex(16);r['paid_rewards']={};r['reward_pending']=False;r['reward_failed']=False
@@ -917,8 +928,7 @@ def begin(r,rematch=False):
     for a in actors.values(): a['y']=680; safe(a)
     for i,a in actors.items():
         a['bot']=i not in r['clients']
-        info=r.get('player_classes',{}).get(i,{}) if not a['bot'] else {}; k=info.get('selected','blue'); lv=info.get('owned',{}).get(k,{}).get('level',1)
-        a.update(character=k if k in accounts.CLASSES else 'blue',level=max(1,min(10,lv)),energy=1.,extraJump=1,rescues=0,rescueProgress=0.)
+        a.update(**room_class(r,i),energy=1.,extraJump=1,rescues=0,rescueProgress=0.)
         a['skin']=clean_skins(r.get('player_skins',{}).get(i) if not a['bot'] else None)[a['kind']]
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
     r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],mineCDMax=5,fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None,anchorTarget=None)
@@ -1208,17 +1218,18 @@ async def handler(ws):
                         room['difficulty']=m['difficulty']; changed=True
                     elif action=='random': room['random']=not room['random']; changed=True
                     elif action=='watchable': room['watchable']=not room['watchable']; changed=True
-                    elif action=='skillmode' and m.get('value') in ('all','normal','none'):
-                        room['skill_mode']='none';changed=True
-                    elif action=='cdscale' and type(m.get('value')) in (int,float) and m['value'] in (.5,1,2):
-                        room['cd_scale']=m['value'];changed=True
                     elif action=='limit' and type(m.get('limit')) is int and m['limit'] in (30,45,60,90,120,180) and room['limit']!=m['limit']:
                         room['limit']=m['limit']; changed=True
                     elif action=='map' and isinstance(m.get('map'),str) and m['map'] in (*MAPS,'random') and room.get('map')!=m['map']:
                         room['map']=m['map']; changed=True
                     if changed: lobby(room)
-                elif typ=='loadout' and type(m.get('index')) is int and 0<=m['index']<4 and type(m.get('value')) is int and 0<=m['value']<len(CHOICES[m['index']]):
-                    i=m['index']; room['loadouts'][slot][i]=m['value']; lobby(room)
+                elif typ=='room_character':
+                    k=m.get('character'); info=room.setdefault('player_classes',{}).setdefault(slot,{})
+                    owned=info.get('owned',{'blue':{'level':1}})
+                    if not isinstance(k,str) or k not in accounts.CLASSES or k not in owned:
+                        await send(ws,dict(type='error',reason='character'));continue
+                    if k!=info.get('selected','blue'):
+                        info['selected']=k; lobby(room)
                 elif typ=='ready' and not leader and len(room['clients'])>=2 and m.get('revision')==room['revision']:
                     (room['ready'].add if m.get('ready') is True else room['ready'].discard)(slot); room['updated']=now; publish(room)
                 elif typ=='start' and leader and not room['reserved'] and all(i in room['ready'] for i in room['clients'] if i!=room['leader']) and m.get('revision')==room['revision']:
@@ -1309,7 +1320,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.1 listening',flush=True)
+        print('TAG BATTLE v20.2 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
