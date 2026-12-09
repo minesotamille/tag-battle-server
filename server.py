@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.7' # new room rules and live resume semantics
-RELEASE='20.7'
+VERSION='20.8' # new room rules and live resume semantics
+RELEASE='20.8'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -489,6 +489,13 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
     # Spread expensive decisions among bots; immediate charge/rescue stops remain outside this planner.
     if tick%3 != a.get('slot',0)%3:
         return (plan['move'],False,plan['hold']) if plan else (0,False,False)
+    failures=ai.setdefault('failed208',[])
+    failures[:]=[f for f in failures if tick<f[5]][-16:]
+    if plan and 'origin208' in plan and not changed:
+        ox,oy,tx,ty=plan['origin208']
+        before=abs(ox-tx)+1.35*abs(oy-ty);after=abs(a['x']-tx)+1.35*abs(a['y']-ty)
+        if before>45 and (distance((ox,oy),(a['x'],a['y']))<22 or after>before-8):
+            failures.append((ox,oy,plan['move'],plan.get('jump208',False),plan['hold'],tick+240))
     history=ai.setdefault('visits',[]);history.append((a['x'],a['y']));del history[:-9]
     # If blocked for over a second, commit to a detour rather than oscillating.
     stuck=len(history)>=7 and max(distance((a['x'],a['y']),q) for q in history[-7:])<32 and distance(center(a),center(target))>75
@@ -506,7 +513,13 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
         if overhead:
             l,t,w,h=max(overhead,key=lambda p:p[1]);edges=[x for x in (l-19,l+w+19) if 35<=x<=1065]
             if edges:
-                x=min(edges,key=lambda x:abs(x-a['x'])+(max(0,145-abs(x-b['x'])) if a['kind']=='runner' else 0));target=dict(x=x,y=a['y'],size=30,ground=a['ground']);goal=target_support(target)
+                def edge_cost(x):
+                    d=sign(x-a['x'])
+                    return abs(x-a['x'])+(max(0,145-abs(x-b['x'])) if a['kind']=='runner' else 0)+sum(85 for fx,fy,fd,fj,fh,until in failures if fd==d and abs(fx-a['x'])<60 and abs(fy-a['y'])<65)
+                x=min(edges,key=edge_cost);target=dict(x=x,y=a['y'],size=30,ground=a['ground']);goal=target_support(target)
+                if a['ground'] and abs(x-a['x'])>5:
+                    d=sign(x-a['x']);ai['motion']=dict(move=d,hold=False,until=tick+min(24,max(3,math.ceil(abs(x-a['x'])/4))),jump208=False,origin208=(a['x'],a['y'],x,a['y']))
+                    return d,False,False
     delta=target['x']-a['x'];desired=sign(delta) or (1 if a['x']<550 else -1)
     # Keep a safe grounded bot still when it reaches the rescue/collection contact point.
     if task=='rescue' and overlap(box(a),box(target)):return 0,False,False
@@ -547,10 +560,11 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
                 if task=='rescue' and not detour and overlap(box(c),box(target)):v-=100
                 if task=='hunt' and not detour and overlap(box(c),box(target)):v-=180
                 val=min(val,v)
+        val+=min(360,sum(125 for fx,fy,fd,fj,fh,until in failures if fd==d and fj==j and fh==h and abs(fx-a['x'])<65 and abs(fy-a['y'])<70))
         if best is None or val<best[0]:best=(val,d,j,h)
     _,d,j,h=best
     # A route that advances nothing should be replanned rather than repeat a stale jump.
-    ai['motion']=dict(move=d,hold=h,until=tick+(30,24,21,18)[ai.get('difficulty',1)])
+    ai['motion']=dict(move=d,hold=h,until=tick+(30,24,21,18)[ai.get('difficulty',1)],jump208=j,origin208=(a['x'],a['y'],target['x'],target['y']))
     return d,j,h
 
 def bot_control(r,slot):
@@ -570,10 +584,18 @@ def bot_control(r,slot):
                 q=min(eligible,key=lambda q:distance(center(q),center(a)));target=q;task='rescue'
                 if overlap(box(a),box(q)):ai.pop('motion',None);ai['task']=('rescue',q['slot']);return 0,False,False
         if target is None and r.get('crystalBank',0)<10 and threat>185 and r.get('crystals'):
-            candidates=[c for c in r['crystals'] if c['support'] in ACTIVE_IDS and distance((c['x'],c['y']),center(b))>max(135,distance((c['x'],c['y']),center(a))*.85+65)]
+            blocked=ai.setdefault('crystalAvoid208',{});
+            for key in list(blocked):
+                if tick>=blocked[key]:del blocked[key]
+            candidates=[c for c in r['crystals'] if (c['support'],round(c['x'])) not in blocked and c['support'] in ACTIVE_IDS and distance((c['x'],c['y']),center(b))>max(135,distance((c['x'],c['y']),center(a))*.85+65)]
             if candidates:
                 c=min(candidates,key=lambda c:distance((c['x'],c['y']),center(a))+abs(c['y']-a['y'])*.4+sum(max(0,65-distance((c['x'],c['y']),center(q))) for q in others))
-                target=dict(x=c['x'],y=PLATFORMS[c['support']][1],size=30,ground=True,ghost=0);task='crystal'
+                key=(c['support'],round(c['x']));dist_now=distance((c['x'],c['y']),center(a));attempt=ai.get('crystalAttempt208')
+                if not attempt or attempt[0]!=key or dist_now<attempt[2]-45:
+                    ai['crystalAttempt208']=(key,tick,dist_now)
+                elif tick-attempt[1]>=150:
+                    blocked[key]=tick+300;ai.pop('crystalAttempt208',None);ai.pop('motion',None);c=None
+                if c is not None:target=dict(x=c['x'],y=PLATFORMS[c['support']][1],size=30,ground=True,ghost=0);task='crystal' 
     # Hysteresis: finish charging instead of restarting movement as soon as a threshold is crossed.
     safe_gap=distance(center(a),center(target)) if task=='hunt' and target else threat
     safe=(safe_gap>310 if a['kind']=='oni' else safe_gap>245) and task not in ('rescue',)
@@ -1467,7 +1489,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.7 listening',flush=True)
+        print('TAG BATTLE v20.8 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
