@@ -39,11 +39,11 @@ def require_friend(row):
     if not row or not row[1]: fail('not_friend')
 
 def list_state(c,uid,now):
-    rows=c.execute('''SELECT a.id,a.name,f.requester,f.accepted,p.seen FROM tb_friends f JOIN tb_accounts a ON a.id=CASE WHEN f.lo=%s THEN f.hi ELSE f.lo END LEFT JOIN tb_presence p ON p.account_id=a.id WHERE f.lo=%s OR f.hi=%s ORDER BY a.name,a.id''',(uid,uid,uid)).fetchall()
+    rows=c.execute('''SELECT a.id,a.name,f.requester,f.accepted,p.seen,COALESCE(pr.icon,'nige') FROM tb_friends f JOIN tb_accounts a ON a.id=CASE WHEN f.lo=%s THEN f.hi ELSE f.lo END LEFT JOIN tb_presence p ON p.account_id=a.id LEFT JOIN tb_profiles pr ON pr.account_id=a.id WHERE f.lo=%s OR f.hi=%s ORDER BY a.name,a.id''',(uid,uid,uid)).fetchall()
     unread=dict(c.execute('SELECT sender,COUNT(*) FROM tb_chat WHERE recipient=%s AND seen=0 GROUP BY sender',(uid,)).fetchall())
     friends=[]; incoming=[]; outgoing=[]
-    for x,n,requester,accepted,seen in rows:
-        v=dict(id=x,name=n)
+    for x,n,requester,accepted,seen,icon in rows:
+        v=dict(id=x,name=n,icon=icon)
         if accepted: friends.append(dict(**v,online=bool(seen and seen>=now-35),unread=unread.get(x,0)))
         elif requester==uid: outgoing.append(v)
         else: incoming.append(v)

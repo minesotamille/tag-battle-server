@@ -1,5 +1,5 @@
 """Persistent v18 account store. No connection string or password is logged."""
-import os, time, json, hashlib, secrets, re, hmac, unicodedata
+import os, time, json, hashlib, secrets, re, hmac, unicodedata, zlib, base64
 
 PRICES={f'skin_{r}_{k}':(r,p) for r,ks in [('runner',('border','racing','twilight','galaxy')),('oni',('border','racing','sunset','nova'))] for k,p in zip(ks,(800,1200,2000,5000))}
 DEFAULT={'runner':'nige','oni':'oni'}
@@ -14,6 +14,13 @@ SCHEMA=(
 '''CREATE TABLE IF NOT EXISTS tb_match_history (match_id TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, played BIGINT NOT NULL, role TEXT NOT NULL, won INTEGER NOT NULL, points INTEGER NOT NULL, ranked INTEGER NOT NULL, delta INTEGER NOT NULL, map TEXT NOT NULL, PRIMARY KEY(match_id,account_id))''',
 '''CREATE INDEX IF NOT EXISTS tb_history_user ON tb_match_history(account_id,played)''',
 '''CREATE TABLE IF NOT EXISTS tb_progress_claims (account_id TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, reward_key TEXT NOT NULL, period TEXT NOT NULL, coins BIGINT NOT NULL CHECK(coins>=0), claimed_at BIGINT NOT NULL, PRIMARY KEY(account_id,reward_key,period))''')
+SCHEMA += (
+ "CREATE TABLE IF NOT EXISTS tb_replays (id TEXT PRIMARY KEY, played BIGINT NOT NULL, map TEXT NOT NULL, mode TEXT NOT NULL, duration INTEGER NOT NULL, winner TEXT NOT NULL, frames TEXT NOT NULL)",
+ "CREATE TABLE IF NOT EXISTS tb_replay_members (replay_id TEXT NOT NULL REFERENCES tb_replays(id) ON DELETE CASCADE, account_id TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, PRIMARY KEY(replay_id,account_id))",
+ "CREATE INDEX IF NOT EXISTS tb_replays_played ON tb_replays(played)",
+ "CREATE INDEX IF NOT EXISTS tb_replay_members_account ON tb_replay_members(account_id)",
+ "CREATE TABLE IF NOT EXISTS tb_replay_views (account_id TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, request_id TEXT NOT NULL, replay_id TEXT NOT NULL REFERENCES tb_replays(id) ON DELETE CASCADE, PRIMARY KEY(account_id,request_id))",
+)
 class AccountError(Exception): pass
 
 def connect():
@@ -88,7 +95,7 @@ def public_profile(c,uid):
 
 def save_public(c,uid,m):
     icon=m.get('icon');title=m.get('title');bio=m.get('bio')
-    if icon not in ('nige','oni','neutral17') or title not in earned_titles(c,uid) or not isinstance(bio,str) or len(bio)>100 or any(unicodedata.category(ch).startswith('C') for ch in bio):raise AccountError('profile_invalid')
+    if icon not in available_icons(c,uid) or title not in earned_titles(c,uid) or not isinstance(bio,str) or len(bio)>100 or any(unicodedata.category(ch).startswith('C') for ch in bio):raise AccountError('profile_invalid')
     c.execute('INSERT INTO tb_profiles(account_id,icon,title,bio) VALUES(%s,%s,%s,%s) ON CONFLICT(account_id) DO UPDATE SET icon=excluded.icon,title=excluded.title,bio=excluded.bio',(uid,icon,title,bio))
     return public_profile(c,uid)
 
@@ -102,7 +109,7 @@ def profile(row):
 def get_profile(c,uid,lock=False):
     row=c.execute('SELECT id,name,coins,owned,equipped FROM tb_accounts WHERE id=%s'+(' FOR UPDATE' if lock else ''),(uid,)).fetchone()
     if not row: raise AccountError('auth_required')
-    return profile(row)
+    p=profile(row); icon=c.execute('SELECT icon FROM tb_profiles WHERE account_id=%s',(uid,)).fetchone(); p['icon']=icon[0] if icon else 'nige'; return p
 
 def auth(c,token):
     if not valid_token(token): raise AccountError('auth_required')
@@ -160,9 +167,13 @@ def request(m):
         p=get_profile(c,uid,lock=action in ('buy','equip','rename'))
         if action=='profile': return dict(profile=p)
         if action=='public_profile':return dict(public=dict(public_profile(c,uid),titles=earned_titles(c,uid)))
-        if action=='save_public':return dict(public=dict(save_public(c,uid,m),titles=earned_titles(c,uid)))
+        if action=='save_public':
+            get_profile(c,uid,lock=True);return dict(public=dict(save_public(c,uid,m),titles=earned_titles(c,uid)),profile=get_profile(c,uid))
         if action=='progression':return dict(progression=progression(c,uid,int(time.time())))
         if action=='claim_progression':return claim_progression(c,uid,m)
+        if action=='claim_all':return claim_progression(c,uid,m,True)
+        if action=='replay_list':return dict(replays=replay_list(c,uid))
+        if action=='replay_view':return replay_view(c,uid,m)
         if action=='leaderboard':return dict(leaderboard=leaderboard(c,uid,m))
         if action=='rating':return dict(rating=rating(c,uid))
         if action=='rename':
@@ -248,17 +259,55 @@ def progression(c,uid,now):
     items += [item(k,j,e,'achievement',m,n,r,total[m],'all',t) for k,j,e,m,n,r,t in ACHIEVEMENTS]
     return dict(items=items,daily=periods['daily'][2],weekly=periods['weekly'][2])
 
-def claim_progression(c,uid,m):
-    # The account lock serializes purchases, match rewards, and claims across devices.
+def available_icons(c,uid):
+    return ['nige','oni','neutral17']+get_profile(c,uid)['owned']
+
+def claim_progression(c,uid,m,all_ready=False):
     get_profile(c,uid,lock=True)
     now=int(time.time()); data=progression(c,uid,now)
-    item=next((x for x in data['items'] if x['key']==m.get('key') and x['period']==m.get('period')),None)
-    if not item:raise AccountError('reward_period')
-    if item['progress']<item['goal']:raise AccountError('reward_locked')
+    if all_ready:
+        items=[x for x in data['items'] if not x['claimed'] and x['progress']>=x['goal']]
+    else:
+        item=next((x for x in data['items'] if x['key']==m.get('key') and x['period']==m.get('period')),None)
+        if not item:raise AccountError('reward_period')
+        if item['progress']<item['goal']:raise AccountError('reward_locked')
+        items=[item]
     paid=0
-    if c.execute('INSERT INTO tb_progress_claims(account_id,reward_key,period,coins,claimed_at) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING coins',(uid,item['key'],item['period'],item['coins'],now)).fetchone():
-        paid=item['coins'];c.execute('UPDATE tb_accounts SET coins=coins+%s WHERE id=%s',(paid,uid))
+    for item in items:
+        if c.execute('INSERT INTO tb_progress_claims(account_id,reward_key,period,coins,claimed_at) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING coins',(uid,item['key'],item['period'],item['coins'],now)).fetchone():paid+=item['coins']
+    if paid:c.execute('UPDATE tb_accounts SET coins=coins+%s WHERE id=%s',(paid,uid))
     return dict(profile=get_profile(c,uid),progression=progression(c,uid,now),paid=paid)
+
+REPLAY_COST=200
+REPLAY_RETENTION=7*86400
+
+def save_replay(data):
+    frames=json.dumps(data['frames'],separators=(',',':'),ensure_ascii=False)
+    if len(frames.encode())>4_000_000 or not data['members'] or not data['frames']:return
+    frames='z:'+base64.b64encode(zlib.compress(frames.encode(),6)).decode('ascii')
+    with connect() as c:
+        c.execute('DELETE FROM tb_replays WHERE played<%s',(int(time.time())-REPLAY_RETENTION,))
+        c.execute('INSERT INTO tb_replays(id,played,map,mode,duration,winner,frames) VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING',(data['id'],data['played'],data['map'],data['mode'],data['duration'],data['winner'],frames))
+        for uid in sorted(set(data['members'])):
+            c.execute('INSERT INTO tb_replay_members(replay_id,account_id) SELECT %s,id FROM tb_accounts WHERE id=%s ON CONFLICT DO NOTHING',(data['id'],uid))
+
+def replay_list(c,uid):
+    rows=c.execute('SELECT r.id,r.played,r.map,r.mode,r.duration,r.winner FROM tb_replays r JOIN tb_replay_members m ON m.replay_id=r.id WHERE m.account_id=%s AND r.played>=%s ORDER BY r.played DESC,r.id LIMIT 20',(uid,int(time.time())-REPLAY_RETENTION)).fetchall()
+    return [dict(zip(('id','played','map','mode','duration','winner'),r)) for r in rows]
+
+def replay_view(c,uid,m):
+    rid=m.get('id'); nonce=m.get('request_id')
+    if not isinstance(rid,str) or not re.fullmatch(r'[a-f0-9]{32}',rid) or not isinstance(nonce,str) or not re.fullmatch(r'[a-f0-9]{32}',nonce):raise AccountError('bad_request')
+    p=get_profile(c,uid,lock=True)
+    row=c.execute('SELECT r.map,r.duration,r.winner,r.frames FROM tb_replays r JOIN tb_replay_members m ON m.replay_id=r.id WHERE r.id=%s AND m.account_id=%s AND r.played>=%s',(rid,uid,int(time.time())-REPLAY_RETENTION)).fetchone()
+    if not row:raise AccountError('replay_unavailable')
+    old=c.execute('SELECT replay_id FROM tb_replay_views WHERE account_id=%s AND request_id=%s',(uid,nonce)).fetchone()
+    if old and old[0]!=rid:raise AccountError('bad_request')
+    if not old:
+        if p['coins']<REPLAY_COST:raise AccountError('coins')
+        c.execute('INSERT INTO tb_replay_views(account_id,request_id,replay_id) VALUES(%s,%s,%s)',(uid,nonce,rid))
+        c.execute('UPDATE tb_accounts SET coins=coins-%s WHERE id=%s',(REPLAY_COST,uid))
+    return dict(profile=get_profile(c,uid),replay=dict(id=rid,map=row[0],duration=row[1],winner=row[2],frames=json.loads(zlib.decompress(base64.b64decode(row[3][2:])) if row[3].startswith('z:') else row[3])),paid=0 if old else REPLAY_COST)
 
 def leaderboard(c,uid,m):
     metric=m.get('metric','rating');scope=m.get('scope','all')
@@ -268,6 +317,6 @@ def leaderboard(c,uid,m):
     scope_sql='';args=()
     if scope=='friends':
         scope_sql='WHERE a.id=%s OR EXISTS(SELECT 1 FROM tb_friends f WHERE f.accepted=1 AND ((f.lo=%s AND f.hi=a.id) OR (f.hi=%s AND f.lo=a.id)))';args=(uid,uid,uid)
-    sql=f'''WITH totals AS (SELECT a.id,a.name,COALESCE(p.rating,1000) AS rating,COUNT(h.match_id) AS games,COALESCE(SUM(h.won),0) AS wins,COALESCE(SUM(h.ranked),0) AS rated FROM tb_accounts a LEFT JOIN tb_profiles p ON p.account_id=a.id LEFT JOIN tb_match_history h ON h.account_id=a.id {scope_sql} GROUP BY a.id,a.name,p.rating), ranked_rows AS (SELECT *,ROW_NUMBER() OVER(ORDER BY {order},id ASC) AS pos FROM totals WHERE {eligible}) SELECT id,name,rating,games,wins,rated,pos FROM ranked_rows WHERE pos<=50 OR id=%s ORDER BY pos'''
-    rows=[dict(zip(('id','name','rating','games','wins','ranked','position'),r)) for r in c.execute(sql,args+(uid,)).fetchall()]
+    sql=f'''WITH totals AS (SELECT a.id,a.name,COALESCE(p.rating,1000) AS rating,COALESCE(p.icon,'nige') AS icon,COUNT(h.match_id) AS games,COALESCE(SUM(h.won),0) AS wins,COALESCE(SUM(h.ranked),0) AS rated FROM tb_accounts a LEFT JOIN tb_profiles p ON p.account_id=a.id LEFT JOIN tb_match_history h ON h.account_id=a.id {scope_sql} GROUP BY a.id,a.name,p.rating,p.icon), ranked_rows AS (SELECT *,ROW_NUMBER() OVER(ORDER BY {order},id ASC) AS pos FROM totals WHERE {eligible}) SELECT id,name,rating,games,wins,rated,pos,icon FROM ranked_rows WHERE pos<=50 OR id=%s ORDER BY pos'''
+    rows=[dict(zip(('id','name','rating','games','wins','ranked','position','icon'),r)) for r in c.execute(sql,args+(uid,)).fetchall()]
     return dict(rows=[r for r in rows if r['position']<=50],own=next((r for r in rows if r['id']==uid),None),metric=metric,scope=scope)

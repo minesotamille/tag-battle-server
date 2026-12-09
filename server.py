@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='18.5' # wire compatibility
-RELEASE='18.10'
+VERSION='19.0' # new room rules and live resume semantics
+RELEASE='19.0'
 PROTOCOL=18
 import accounts, social
 from collections import defaultdict, deque
@@ -49,7 +49,16 @@ async def db_init_loop():
 
 def account_rate(ws,m):
     now=time.monotonic(); action=m.get('action'); sensitive=action in ('register','login','recover')
-    if not sensitive: return True
+    if not sensitive:
+        if action not in ('claim_all','claim_progression','replay_list','replay_view','save_public','buy','equip'):return True
+        token=m.get('token')
+        if not accounts.valid_token(token):return False
+        key=('action',accounts.digest(token));q=AUTH_LIMITS.setdefault(key,deque())
+        for k in list(AUTH_LIMITS):
+            if k!=key and (not AUTH_LIMITS[k] or now-AUTH_LIMITS[k][-1]>=60):del AUTH_LIMITS[k]
+        while q and now-q[0]>=60:q.popleft()
+        if len(AUTH_LIMITS)>10000 or len(q)>=40:return False
+        q.append(now);return True
     # Render proxy headers are not trusted for authentication. Limit by address and target ID.
     addr=str(ws.remote_address[0] if ws.remote_address else 'unknown')
     forwarded=ws.request.headers.get_all('X-Forwarded-For')
@@ -120,9 +129,9 @@ async def account_handler(ws):
         try: await send(ws,dict(ok=False,reason='db_unavailable'))
         except ConnectionClosed: pass
 
-async def persist_match(r,awards):
+async def persist_match(r,awards,records=None,match_id=None):
     # Match ID and eligible accounts are frozen at the final simulation tick.
-    match_id=r['match_id']; records={v['slot']:dict(played=int(time.time()),role=v['role'],won=bool(v['escaped'] if v['role']=='runner' else r['winner']=='ONI WINS!'),ranked=bool(r.get('ranked')),map=r['active_map']) for v in result_rows(r)}
+    match_id=match_id or r['match_id']; records=records if records is not None else {v['slot']:dict(played=int(time.time()),role=v['role'],won=bool(v['slot'] not in r.get('departed',set()) and v['slot'] in r['clients'] and (v['escaped'] if v['role']=='runner' else r['winner']=='ONI WINS!')),ranked=bool(r.get('ranked')),map=r['active_map']) for v in result_rows(r)}
     for delay in (0,1,3,8):
         try:
             if delay: await asyncio.sleep(delay)
@@ -142,6 +151,7 @@ def clean_skins(value):
     return {r: value.get(r) if isinstance(value.get(r),str) and value[r] in SKIN_IDS[r] else ('oni' if r=='oni' else 'nige') for r in SKIN_IDS}
 
 RECONNECT_SECONDS=60
+REPLAY_MAX_FRAMES=1801
 MATCH_WAIT=30
 MATCH_SELECT=15
 def player_name(value,slot):
@@ -640,10 +650,12 @@ def activate_base(r,i):
 def alive(r): return [a for a in r['actors'].values() if a['kind']=='runner' and not a.get('caught')]
 def activate(r,slot,i):
     a=r['actors'][slot]; base=0 if a['kind']=='runner' else 2
+    if r.get('skill_mode')=='none' or r.get('skill_mode')=='normal' and i%2:return False
     if a.get('caught') or i not in (base,base+1): return False
     r['a']=a if base==0 else alive(r)[0]
     r['names']=r['ability_names'][slot]; r['cd']=r['cooldowns'][slot]
     ok=activate_base(r,i)
+    if ok:r['cd'][i]*=r.get('cd_scale',1)
     if ok and slot in r.get('stats',{}): r['stats'][slot]['ult' if i%2 else 'skill']+=1
     return ok
 def snow_wall_hit(r,s,old,nearest):
@@ -778,9 +790,15 @@ def state(r,slot):
     # Publish direction only for actors whose coordinates are already visible.
     motion={a['slot']:r['inputs'][a['slot']]['move'] for a in [r['b'],*runners] if a is r['b'] or not masked(a).get('hidden')}
     # Only the recipient's own input acknowledgements are needed by prediction.
-    return dict(type='state',playerNames=r['player_names'],ranked=r.get('ranked',False),canRematch=bool(r.get('mode')=='match' and not r.get('ranked') and not r.get('reserved') and len(r['clients'])>=2 and len(r['clients'])==sum(not a['bot'] for a in r['actors'].values())),mode=r.get('mode','room'),you=slot,reward=match_reward(r,slot),rewardPending=bool(r.get('reward_pending')),rewardFailed=bool(r.get('reward_failed')),map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],results=result_rows(r) if r['winner'] else None,tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},motion=motion,names=names,cd=cd,cdmax=[ability_cd(n,i) for i,n in enumerate(names)],mineCDMax=r.get('mineCDMax',5),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
+    return dict(type='state',playerNames=r['player_names'],ranked=r.get('ranked',False),canRematch=bool(r.get('mode')=='match' and not r.get('ranked') and not r.get('reserved') and len(r['clients'])>=2 and len(r['clients'])==sum(not a['bot'] for a in r['actors'].values())),mode=r.get('mode','room'),you=slot,reward=match_reward(r,slot),rewardPending=bool(r.get('reward_pending')),rewardFailed=bool(r.get('reward_failed')),map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],results=result_rows(r) if r['winner'] else None,tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},motion=motion,names=names,cd=cd,cdmax=[ability_cd(n,i)*r.get('cd_scale',1) for i,n in enumerate(names)],mineCDMax=r.get('mineCDMax',5)*r.get('cd_scale',1),skillMode=r.get('skill_mode','all'),reserved=list(r['reserved']),roomRematch=not r['reserved'] and not r.get('departed') and len(r['clients'])==sum(not a['bot'] for a in r['actors'].values()),startIn=max(0,r['start']-time.monotonic()),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
 def send_state(r):
-    for slot,ws in r['clients'].items(): broadcast([ws],pack(state(r,slot)))
+    for slot,ws in list(r['clients'].items()):
+        transport=getattr(ws,'transport',None)
+        pending=transport.get_write_buffer_size() if transport else 0
+        if pending>262144:
+            asyncio.create_task(ws.close(1013,'Connection congested'));continue
+        if pending>65536 and not r['winner'] and not r['events']:continue
+        broadcast([ws],pack(state(r,slot)))
     r['events']=[]
 def new_input(): return dict(move=0,jump=False,skill=False,ult=False,last=time.monotonic(),seq=0,ack=0)
 def slots(r):
@@ -792,7 +810,7 @@ def invite_room(r,uid):
 def create_room(ws,m,now,mode='room'):
     code=f'{secrets.randbelow(1000000):06d}'
     while code in rooms: code=f'{secrets.randbelow(1000000):06d}'
-    r=dict(watchable=False,ranked=bool(m.get('ranked') is True and mode=='match'),ratings={},code=code,instance=secrets.token_hex(16),mode=mode,accounts={},clients={0:ws},player_names={0:player_name(m.get('name'),0)},player_skins={0:clean_skins(m.get('skins'))},reserved={},tokens={},leader=0,roles=['oni','runner','runner','runner'],capacity=4 if mode=='match' else 2,difficulty=1,random=False,limit=60,map='random' if mode=='match' else 'classic',updated=now,phase='queue' if mode=='match' else 'lobby',deadline=now+MATCH_WAIT,closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
+    r=dict(skill_mode='all',cd_scale=1,watchable=False,ranked=bool(m.get('ranked') is True and mode=='match'),ratings={},code=code,instance=secrets.token_hex(16),mode=mode,accounts={},clients={0:ws},player_names={0:player_name(m.get('name'),0)},player_skins={0:clean_skins(m.get('skins'))},reserved={},tokens={},leader=0,roles=['oni','runner','runner','runner'],capacity=4 if mode=='match' else 2,difficulty=1,random=False,limit=60,map='random' if mode=='match' else 'classic',updated=now,phase='queue' if mode=='match' else 'lobby',deadline=now+MATCH_WAIT,closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
     rooms[code]=r
     return r
 
@@ -827,12 +845,16 @@ def match_recover(r,notice):
         match_queue(r,notice)
 
 def lobby(r,notice=''):
+    if r.get('phase')=='result':
+        for i in r.get('departed',set()):
+            r['accounts'].pop(i,None);r['player_names'].pop(i,None);r['player_skins'].pop(i,None)
+        if r['leader'] not in r['clients'] and r['leader'] not in r['reserved'] and r['clients']:r['leader']=next(iter(r['clients']))
     if not any(r['roles'][i]=='oni' for i in slots(r)): assign_roles(r,r['leader'])
     r.update(phase='lobby',ready=set(),votes=set(),updated=time.monotonic(),revision=r['revision']+1)
     publish(r,notice)
 def publish(r,notice=''):
     for slot,ws in r['clients'].items():
-        broadcast([ws],pack(dict(type='lobby',watchable=r.get('watchable',False),code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),playerNames=r.get('player_names',{}),playerSkins=r.get('player_skins',{}),reserved=list(r.get('reserved',{})),slots=slots(r),difficulty=r['difficulty'],roles=r['roles'],random=r['random'],limit=r['limit'],map=r.get('map','classic'),capacity=r['capacity'],ready=slot in r['ready'],readyPlayers=list(r['ready']),allReady=not r.get('reserved') and all(i in r['ready'] for i in r['clients'] if i!=r['leader']),revision=r['revision'],notice=notice,loadout=r['loadouts'][slot])))
+        broadcast([ws],pack(dict(type='lobby',skillMode=r.get('skill_mode','all'),cdScale=r.get('cd_scale',1),watchable=r.get('watchable',False),code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),playerNames=r.get('player_names',{}),playerSkins=r.get('player_skins',{}),reserved=list(r.get('reserved',{})),slots=slots(r),difficulty=r['difficulty'],roles=r['roles'],random=r['random'],limit=r['limit'],map=r.get('map','classic'),capacity=r['capacity'],ready=slot in r['ready'],readyPlayers=list(r['ready']),allReady=not r.get('reserved') and all(i in r['ready'] for i in r['clients'] if i!=r['leader']),revision=r['revision'],notice=notice,loadout=r['loadouts'][slot])))
 def begin(r,rematch=False):
     if r.get('mode')=='match':
         r['match_id']=secrets.token_hex(16);r['paid_rewards']={};r['reward_pending']=False;r['reward_failed']=False
@@ -841,6 +863,7 @@ def begin(r,rematch=False):
         if r['random']: assign_roles(r,secrets.choice(slots(r)))
         for i in slots(r):
             if i not in r['clients']: r['loadouts'][i]=[secrets.randbelow(len(group)) for group in CHOICES]
+    r['replay_id']=secrets.token_hex(16);r['replay_frames']=[];r['replay_events']=[];r['replay_members']=[uid for uid in r['accounts'].values() if uid];r['departed']=set()
     set_map(r['active_map'])
     oni=next(i for i in slots(r) if r['roles'][i]=='oni'); runners=[i for i in slots(r) if i!=oni]
     # Give each match a new formation while keeping initial enemies apart.
@@ -869,6 +892,13 @@ def detach(r,slot,ws,voluntary=False):
     r['clients'].pop(slot,None)
     if voluntary and uid in r.get('party_leaders',{}) and r['phase'] in ('queue','select','recover','lobby'):
         cancel_party(r,r['party_leaders'][uid]);return
+    if r['phase']=='playing':
+        r['inputs'][slot].update(move=0,jump=False,skill=False,ult=False,last=0)
+        if voluntary:
+            r['tokens'].pop(slot,None);r['reserved'].pop(slot,None);r['departed'].add(slot)
+        else:r['reserved'][slot]=time.monotonic()+RECONNECT_SECONDS
+        if not r['clients'] and not r['reserved']:remove_room(r,'empty')
+        return
     if voluntary:
         r['ratings'].pop(slot,None);r['tokens'].pop(slot,None); r['reserved'].pop(slot,None); r['accounts'].pop(slot,None); r.get('player_names',{}).pop(slot,None); r.get('player_skins',{}).pop(slot,None)
     else:
@@ -881,11 +911,18 @@ def detach(r,slot,ws,voluntary=False):
         if r['phase']=='result':
             r['votes'].discard(slot);send_state(r);room_send(r,dict(type='votes',players=list(r['votes']),round=r['round']));return
         match_recover(r,'opponent_left' if voluntary else 'reconnecting')
+    elif r['phase']=='result':
+        r['votes'].discard(slot);send_state(r)
     else: lobby(r,'opponent_left' if voluntary else 'reconnecting')
 
 def expire_reservations(r,now):
     expired=[i for i,t in r.get('reserved',{}).items() if t<=now]
     if not expired:return
+    if r['phase']=='playing':
+        for i in expired:
+            r['reserved'].pop(i,None);r['tokens'].pop(i,None);r['departed'].add(i)
+        if not r['clients'] and not r['reserved']:remove_room(r,'empty')
+        return
     if r['phase'] in ('queue','select','recover','lobby'):
         leaders={r['party_leaders'][r['accounts'][i]] for i in expired if r['accounts'].get(i) in r.get('party_leaders',{})}
         for leader in leaders:
@@ -901,7 +938,8 @@ def expire_reservations(r,now):
         r['leader']=next(iter(r['clients'] or r['reserved']))
     if r.get('mode')=='match':
         if r['phase']!='result': match_recover(r,'reservation_expired')
-    else: lobby(r,'reservation_expired')
+    elif r['phase']!='result': lobby(r,'reservation_expired')
+    else:send_state(r)
 
 def cancel_party(r,leader):
     """Remove only the party whose coordinated entry failed; keep unrelated players."""
@@ -930,6 +968,17 @@ def remove_room(r,reason):
 # WebSocket request handling
 # ---------------------------------------------------------------------------
 WATCHERS={}
+def watch_frame(r):
+    actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime')}) for i,a in r['actors'].items()]
+    return dict(type='watch_state',map=r['active_map'],tick=r['ticks'],elapsed=round(r['ticks']/60,3),limit=r['limit'],winner=r['winner'],actors=actors,shots=[dict(x=round(x['x'],1),y=round(x['y'],1)) for x in r['shots']],fx=r['fx'][:16],blockades=r['blockades'][:8],events=r['events'][:16])
+
+async def persist_replay(data):
+    for delay in (0,1,3):
+        try:
+            if delay:await asyncio.sleep(delay)
+            await db_call(accounts.save_replay,data);return
+        except Exception as e:print('Replay persistence failed:',type(e).__name__,flush=True)
+
 async def spectate(ws):
     uid=None
     try:
@@ -947,8 +996,7 @@ async def spectate(ws):
             if any(uid in q['accounts'].values() for q in rooms.values() if not q['closed'] and q['phase']!='result'):break
             if time.monotonic()-checked>=10:
                 await db_call(social.watch_identity,token,other);checked=time.monotonic()
-            actors=[dict(x=a['x'],y=a['y'],size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin')) for i,a in r['actors'].items()]
-            await asyncio.wait_for(send(ws,dict(type='watch_state',map=r['active_map'],tick=r['ticks'],elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],actors=actors)),2)
+            await asyncio.wait_for(send(ws,watch_frame(r)),2)
             if r['winner']:break
             await asyncio.sleep(.10)
         await send(ws,dict(type='watch_end'))
@@ -1014,6 +1062,10 @@ async def handler(ws):
                 old=room['clients'].get(slot); room['clients'][slot]=ws; room['reserved'].pop(slot,None)
                 if old and old is not ws: asyncio.create_task(old.close(4000,'Session resumed'))
                 await issue_session(room,slot,ws)
+                if room['phase'] in ('playing','result'):
+                    room['inputs'][slot]=new_input()
+                    await send(ws,dict(type='start',code=room['code'],mode=room['mode'],role=room['roles'][slot],state=state(room,slot),resumed=True))
+                    continue
                 if room.get('mode')=='match':
                     if room['phase']=='result':
                         await send(ws,dict(type='start',code=room['code'],mode='match',role=room['roles'][slot],state=state(room,slot)))
@@ -1112,7 +1164,11 @@ async def handler(ws):
                         room['difficulty']=m['difficulty']; changed=True
                     elif action=='random': room['random']=not room['random']; changed=True
                     elif action=='watchable': room['watchable']=not room['watchable']; changed=True
-                    elif action=='limit' and type(m.get('limit')) is int and m['limit'] in (30,60,120) and room['limit']!=m['limit']:
+                    elif action=='skillmode' and m.get('value') in ('all','normal','none'):
+                        room['skill_mode']=m['value'];changed=True
+                    elif action=='cdscale' and type(m.get('value')) in (int,float) and m['value'] in (.5,1,2):
+                        room['cd_scale']=m['value'];changed=True
+                    elif action=='limit' and type(m.get('limit')) is int and m['limit'] in (30,45,60,90,120,180) and room['limit']!=m['limit']:
                         room['limit']=m['limit']; changed=True
                     elif action=='map' and isinstance(m.get('map'),str) and m['map'] in (*MAPS,'random') and room.get('map')!=m['map']:
                         room['map']=m['map']; changed=True
@@ -1129,7 +1185,7 @@ async def handler(ws):
                     inp['move']=d; inp['last']=now; inp['seq']=seq; inp['jump']|=m.get('jump') is True and now>=room['start']; inp['skill']|=m.get('skill') is True and now>=room['start']; inp['ult']|=m.get('ult') is True and now>=room['start']
             elif phase=='result' and m.get('round')==room['round']:
                 if typ=='lobby': lobby(room,'back')
-                elif typ=='rematch':
+                elif typ=='rematch' and not room['reserved'] and not room.get('departed') and len(room['clients'])==sum(not a['bot'] for a in room['actors'].values()):
                     room['votes'].add(slot); room['updated']=now
                     if len(room['votes'])==len(room['clients']): begin(room,True)
                     else: room_send(room,dict(type='votes',players=list(room['votes']),round=room['round']))
@@ -1185,12 +1241,20 @@ async def tick_loop():
                     r['stats'][a['slot']]['nearTicks']+=1
             update_effects(r)
             if now-r['start']>3600: remove_room(r,'expired'); continue
+            r['replay_events'].extend(r['events'])
+            if (r['ticks']%6==0 or r['winner']) and len(r['replay_frames'])<REPLAY_MAX_FRAMES and r['replay_members']:
+                frame=watch_frame(r);frame['events']=r['replay_events'][:32];r['replay_events']=[];r['replay_frames'].append(json.loads(pack(frame)))
             if r['winner']:
+                if r['replay_frames']:
+                    data=dict(id=r['replay_id'],played=int(time.time()),map=r['active_map'],mode=r['mode'],duration=round(r['ticks']/60),winner=r['winner'],frames=r['replay_frames'],members=r['replay_members'])
+                    asyncio.create_task(persist_replay(data))
                 r['phase']='result'; r['updated']=now
                 if r.get('mode')=='match':
-                    awards=[(v['slot'],r['accounts'][v['slot']],v['points']) for v in result_rows(r) if not v['bot'] and v['slot'] in r['clients'] and r['accounts'].get(v['slot'])]
+                    awards=[(v['slot'],r['accounts'][v['slot']],v['points'] if v['slot'] in r['clients'] and v['slot'] not in r['departed'] else 0) for v in result_rows(r) if not v['bot'] and r['accounts'].get(v['slot'])]
                     r['reward_pending']=bool(awards)
-                    if awards: asyncio.create_task(persist_match(r,awards))
+                    if awards:
+                        records={v['slot']:dict(played=int(time.time()),role=v['role'],won=bool(v['slot'] not in r['departed'] and v['slot'] in r['clients'] and (v['escaped'] if v['role']=='runner' else r['winner']=='ONI WINS!')),ranked=bool(r.get('ranked')),map=r['active_map']) for v in result_rows(r)}
+                        asyncio.create_task(persist_match(r,awards,records,r['match_id']))
             # Send capture events immediately, rather than waiting for the next 30 Hz snapshot.
             if r['ticks']%2==0 or r['winner'] or 'tag' in r['events']: send_state(r)
         next_tick+=DT
@@ -1202,7 +1266,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v18.3 listening',flush=True)
+        print('TAG BATTLE v19.0 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
