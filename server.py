@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.11' # new room rules and live resume semantics
-RELEASE='20.11'
+VERSION='20.12' # new room rules and live resume semantics
+RELEASE='20.12'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -50,7 +50,7 @@ async def db_init_loop():
 def account_rate(ws,m):
     now=time.monotonic(); action=m.get('action'); sensitive=action in ('register','login','recover')
     if not sensitive:
-        if action not in ('claim_all','claim_progression','replay_list','replay_view','history211','save_public','buy','equip','character_buy','character_equip','character_upgrade','character_skin'):return True
+        if action not in ('leaderboard212','claim_all','claim_progression','replay_list','replay_view','history211','save_public','buy','equip','character_buy','character_equip','character_upgrade','character_skin'):return True
         token=m.get('token')
         if not accounts.valid_token(token):return False
         key=('action',accounts.digest(token));q=AUTH_LIMITS.setdefault(key,deque())
@@ -1579,7 +1579,7 @@ async def replay_cleanup_loop211():
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.11 listening',flush=True)
+        print('TAG BATTLE v20.12 listening',flush=True)
         asyncio.create_task(db_init_loop())
         asyncio.create_task(replay_cleanup_loop211())
         await tick_loop()

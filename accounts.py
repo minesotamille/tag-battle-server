@@ -101,7 +101,9 @@ def public_profile(c,uid):
     games,wins=c.execute('SELECT COUNT(*),COALESCE(SUM(won),0) FROM tb_match_history WHERE account_id=%s',(uid,)).fetchone()
     ranked=c.execute('SELECT COUNT(*) FROM tb_match_history WHERE account_id=%s AND ranked=1',(uid,)).fetchone()[0]
     rows=c.execute('SELECT played,role,won,points,ranked,delta,map,match_id FROM tb_match_history WHERE account_id=%s ORDER BY played DESC,match_id DESC LIMIT 20',(uid,)).fetchall()
-    return dict(id=uid,name=p['name'],icon=row[0],title=row[1],bio=row[2],rating=row[3],games=games,wins=wins,ranked=ranked,history=[dict(zip(('played','role','won','points','ranked','delta','map','match_id'),r)) for r in rows])
+    counts=progression_counts(c,uid);counts['skins']=len(p['owned'])
+    badges=[dict(key=k,ja=j,en=e,metric=m,goal=n,progress=n,group='achievement') for k,j,e,m,n,_,_ in ACHIEVEMENTS if counts[m]>=n]
+    return dict(badges=badges,id=uid,name=p['name'],icon=row[0],title=row[1],bio=row[2],rating=row[3],games=games,wins=wins,ranked=ranked,history=[dict(zip(('played','role','won','points','ranked','delta','map','match_id'),r)) for r in rows])
 
 def save_public(c,uid,m):
     icon=m.get('icon');title=m.get('title');bio=m.get('bio')
@@ -220,6 +222,7 @@ def request(m):
         if action=='history211':return dict(history=history211(c,uid))
         if action=='replay_view':return replay_view(c,uid,m)
         if action=='leaderboard':return dict(leaderboard=leaderboard(c,uid,m))
+        if action=='leaderboard212':return dict(boards=leaderboards212(c,uid))
         if action=='rating':return dict(rating=rating(c,uid))
         if action=='rename':
             n=name(m.get('name'));reserve_name(c,uid,n);c.execute('UPDATE tb_accounts SET name=%s WHERE id=%s',(n,uid))
@@ -324,11 +327,12 @@ def claim_progression(c,uid,m,all_ready=False):
         if not item:raise AccountError('reward_period')
         if item['progress']<item['goal']:raise AccountError('reward_locked')
         items=[item]
-    paid=0
+    paid=0; claimed_items=[]
     for item in items:
-        if c.execute('INSERT INTO tb_progress_claims(account_id,reward_key,period,coins,claimed_at) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING coins',(uid,item['key'],item['period'],item['coins'],now)).fetchone():paid+=item['coins']
+        if c.execute('INSERT INTO tb_progress_claims(account_id,reward_key,period,coins,claimed_at) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING coins',(uid,item['key'],item['period'],item['coins'],now)).fetchone():
+            paid+=item['coins']; claimed_items.append(item)
     if paid:c.execute('UPDATE tb_accounts SET coins=coins+%s WHERE id=%s',(paid,uid))
-    return dict(profile=get_profile(c,uid),progression=progression(c,uid,now),paid=paid)
+    return dict(profile=get_profile(c,uid),progression=progression(c,uid,now),paid=paid,claimed_items=claimed_items)
 
 REPLAY_COST=200
 REPLAY_RETENTION=7*86400
@@ -432,3 +436,22 @@ def leaderboard(c,uid,m):
     sql=f'''WITH totals AS (SELECT a.id,a.name,COALESCE(p.rating,1000) AS rating,COALESCE(p.icon,'nige') AS icon,COUNT(h.match_id) AS games,COALESCE(SUM(h.won),0) AS wins,COALESCE(SUM(h.ranked),0) AS rated FROM tb_accounts a LEFT JOIN tb_profiles p ON p.account_id=a.id LEFT JOIN tb_match_history h ON h.account_id=a.id {scope_sql} GROUP BY a.id,a.name,p.rating,p.icon), ranked_rows AS (SELECT *,ROW_NUMBER() OVER(ORDER BY {order},id ASC) AS pos FROM totals WHERE {eligible}) SELECT id,name,rating,games,wins,rated,pos,icon FROM ranked_rows WHERE pos<=50 OR id=%s ORDER BY pos'''
     rows=[dict(zip(('id','name','rating','games','wins','ranked','position','icon'),r)) for r in c.execute(sql,args+(uid,)).fetchall()]
     return dict(rows=[r for r in rows if r['position']<=50],own=next((r for r in rows if r['id']==uid),None),metric=metric,scope=scope)
+
+
+def leaderboards212(c,uid):
+    """Aggregate once per scope, then rank using identical eligibility and tie-breaks."""
+    boards={}
+    metrics={'rating':('rating DESC,games DESC','rated>0'),'wins':('wins DESC,games ASC','games>0'),'winrate':('(1.0*wins/games) DESC,games DESC','games>=10')}
+    for scope in ('all','friends'):
+        scope_sql='';args=()
+        if scope=='friends':
+            scope_sql='WHERE a.id=%s OR EXISTS(SELECT 1 FROM tb_friends f WHERE f.accepted=1 AND ((f.lo=%s AND f.hi=a.id) OR (f.hi=%s AND f.lo=a.id)))';args=(uid,uid,uid)
+        totals=f"SELECT a.id,a.name,COALESCE(p.rating,1000) AS rating,COALESCE(p.icon,'nige') AS icon,COUNT(h.match_id) AS games,COALESCE(SUM(h.won),0) AS wins,COALESCE(SUM(h.ranked),0) AS rated FROM tb_accounts a LEFT JOIN tb_profiles p ON p.account_id=a.id LEFT JOIN tb_match_history h ON h.account_id=a.id {scope_sql} GROUP BY a.id,a.name,p.rating,p.icon"
+        parts=[]
+        for metric,(order,eligible) in metrics.items():
+            parts.append(f"SELECT '{metric}' AS metric,id,name,rating,games,wins,rated,pos,icon FROM (SELECT *,ROW_NUMBER() OVER(ORDER BY {order},id ASC) AS pos FROM totals WHERE {eligible}) AS ranked_{metric} WHERE pos<=50 OR id=%s")
+        rows=c.execute('WITH totals AS ('+totals+') '+' UNION ALL '.join(parts)+' ORDER BY metric,pos',args+(uid,uid,uid)).fetchall()
+        for metric in metrics:
+            rr=[dict(zip(('id','name','rating','games','wins','ranked','position','icon'),r[1:])) for r in rows if r[0]==metric]
+            boards[scope+':'+metric]=dict(rows=[r for r in rr if r['position']<=50],own=next((r for r in rr if r['id']==uid),None),metric=metric,scope=scope)
+    return boards
