@@ -4,7 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='18.5'
+VERSION='18.5' # wire compatibility
+RELEASE='18.10'
 PROTOCOL=18
 import accounts, social
 from collections import defaultdict, deque
@@ -1197,7 +1198,7 @@ async def tick_loop():
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
 def health(connection,request):
-    if not request.path.split('?')[0].startswith('/ws'): return connection.respond(200,f'TAG BATTLE v{VERSION} server ready | protocol {PROTOCOL} | rules {RULESET_ID} | database {"ready" if DB_READY else "unavailable"}\n')
+    if not request.path.split('?')[0].startswith('/ws'): return connection.respond(200,f'TAG BATTLE v{RELEASE} server ready | protocol {PROTOCOL} | rules {RULESET_ID} | database {"ready" if DB_READY else "unavailable"}\n')
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):

@@ -12,7 +12,8 @@ SCHEMA=(
 '''CREATE TABLE IF NOT EXISTS tb_usernames (key TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE REFERENCES tb_accounts(id) ON DELETE CASCADE)''',
 '''CREATE TABLE IF NOT EXISTS tb_profiles (account_id TEXT PRIMARY KEY REFERENCES tb_accounts(id) ON DELETE CASCADE, icon TEXT NOT NULL DEFAULT 'nige', title TEXT NOT NULL DEFAULT '', bio TEXT NOT NULL DEFAULT '', rating INTEGER NOT NULL DEFAULT 1000)''',
 '''CREATE TABLE IF NOT EXISTS tb_match_history (match_id TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, played BIGINT NOT NULL, role TEXT NOT NULL, won INTEGER NOT NULL, points INTEGER NOT NULL, ranked INTEGER NOT NULL, delta INTEGER NOT NULL, map TEXT NOT NULL, PRIMARY KEY(match_id,account_id))''',
-'''CREATE INDEX IF NOT EXISTS tb_history_user ON tb_match_history(account_id,played)''')
+'''CREATE INDEX IF NOT EXISTS tb_history_user ON tb_match_history(account_id,played)''',
+'''CREATE TABLE IF NOT EXISTS tb_progress_claims (account_id TEXT NOT NULL REFERENCES tb_accounts(id) ON DELETE CASCADE, reward_key TEXT NOT NULL, period TEXT NOT NULL, coins BIGINT NOT NULL CHECK(coins>=0), claimed_at BIGINT NOT NULL, PRIMARY KEY(account_id,reward_key,period))''')
 class AccountError(Exception): pass
 
 def connect():
@@ -87,7 +88,7 @@ def public_profile(c,uid):
 
 def save_public(c,uid,m):
     icon=m.get('icon');title=m.get('title');bio=m.get('bio')
-    if icon not in ('nige','oni','neutral17') or title not in ('','rookie','runner','oni') or not isinstance(bio,str) or len(bio)>100 or any(unicodedata.category(ch).startswith('C') for ch in bio):raise AccountError('profile_invalid')
+    if icon not in ('nige','oni','neutral17') or title not in earned_titles(c,uid) or not isinstance(bio,str) or len(bio)>100 or any(unicodedata.category(ch).startswith('C') for ch in bio):raise AccountError('profile_invalid')
     c.execute('INSERT INTO tb_profiles(account_id,icon,title,bio) VALUES(%s,%s,%s,%s) ON CONFLICT(account_id) DO UPDATE SET icon=excluded.icon,title=excluded.title,bio=excluded.bio',(uid,icon,title,bio))
     return public_profile(c,uid)
 
@@ -158,8 +159,11 @@ def request(m):
             c.execute('DELETE FROM tb_sessions WHERE token=%s',(digest(m['token']),)); return {}
         p=get_profile(c,uid,lock=action in ('buy','equip','rename'))
         if action=='profile': return dict(profile=p)
-        if action=='public_profile':return dict(public=public_profile(c,uid))
-        if action=='save_public':return dict(public=save_public(c,uid,m))
+        if action=='public_profile':return dict(public=dict(public_profile(c,uid),titles=earned_titles(c,uid)))
+        if action=='save_public':return dict(public=dict(save_public(c,uid,m),titles=earned_titles(c,uid)))
+        if action=='progression':return dict(progression=progression(c,uid,int(time.time())))
+        if action=='claim_progression':return claim_progression(c,uid,m)
+        if action=='leaderboard':return dict(leaderboard=leaderboard(c,uid,m))
         if action=='rating':return dict(rating=rating(c,uid))
         if action=='rename':
             n=name(m.get('name'));reserve_name(c,uid,n);c.execute('UPDATE tb_accounts SET name=%s WHERE id=%s',(n,uid))
@@ -192,3 +196,78 @@ def award(match_id,awards,records=None):
             row=c.execute('SELECT delta,ranked FROM tb_match_history WHERE match_id=%s AND account_id=%s',(match_id,uid)).fetchone() if records else None
             result[slot]=dict(id=match_id,coins=actual,balance=p['coins'],account=uid,rating=rating(c,uid),delta=row[0] if row else 0,rated=bool(row and row[1]))
     return result
+
+# v18.10 progression. All quantities and calendar boundaries are server-authoritative.
+# Legacy titles remain available; additional titles are permanently earned from recorded matches.
+ACHIEVEMENTS=(
+ ('first_match','初陣','First match','games',1,50,'first_match'),
+ ('first_win','初勝利','First win','wins',1,100,'first_win'),
+ ('games_25','常連プレイヤー','Regular','games',25,250,'games_25'),
+ ('games_100','百戦錬磨','Veteran','games',100,800,'games_100'),
+ ('wins_10','勝利の始まり','Winning streak','wins',10,250,'wins_10'),
+ ('wins_50','勝利の達人','Victor','wins',50,600,'wins_50'),
+ ('runner_20','逃走の達人','Escape artist','runner',20,500,'runner_20'),
+ ('oni_20','鬼の達人','Master Oni','oni',20,500,'oni_20'),
+ ('rated_20','真剣勝負','Competitor','ranked',20,400,'rated_20'),
+ ('skins_8','コレクター','Collector','skins',8,500,'skins_8'),
+)
+MISSIONS=(
+ ('daily_games','デイリー：3試合','Daily: 3 matches','daily','games',3,100),
+ ('daily_win','デイリー：1勝','Daily: 1 win','daily','wins',1,100),
+ ('daily_runner','デイリー：逃げで1勝','Daily: 1 runner win','daily','runner',1,100),
+ ('daily_oni','デイリー：鬼で1勝','Daily: 1 Oni win','daily','oni',1,100),
+ ('weekly_games','ウィークリー：15試合','Weekly: 15 matches','weekly','games',15,400),
+ ('weekly_wins','ウィークリー：5勝','Weekly: 5 wins','weekly','wins',5,400),
+ ('weekly_rated','ウィークリー：レート戦5試合','Weekly: 5 rated matches','weekly','ranked',5,300),
+)
+
+def calendar_periods(now):
+    from datetime import datetime, timezone, timedelta
+    jst=timezone(timedelta(hours=9)); day=datetime.fromtimestamp(now,jst).replace(hour=0,minute=0,second=0,microsecond=0)
+    week=day-timedelta(days=day.weekday())
+    return {'daily':(day.date().isoformat(),int(day.timestamp()),int((day+timedelta(days=1)).timestamp())), 'weekly':(week.date().isoformat(),int(week.timestamp()),int((week+timedelta(days=7)).timestamp()))}
+
+def progression_counts(c,uid,start=None,end=None):
+    sql='SELECT COUNT(*),COALESCE(SUM(won),0),COALESCE(SUM(CASE WHEN role=\'runner\' THEN won ELSE 0 END),0),COALESCE(SUM(CASE WHEN role=\'oni\' THEN won ELSE 0 END),0),COALESCE(SUM(ranked),0) FROM tb_match_history WHERE account_id=%s'
+    args=(uid,)
+    if start is not None:sql+=' AND played>=%s AND played<%s';args+=(start,end)
+    return dict(zip(('games','wins','runner','oni','ranked'),c.execute(sql,args).fetchone()))
+
+def earned_titles(c,uid):
+    counts=progression_counts(c,uid);counts['skins']=len(get_profile(c,uid)['owned'])
+    return ['','rookie','runner','oni']+[t for _,_,_,key,goal,_,t in ACHIEVEMENTS if counts[key]>=goal]
+
+def progression(c,uid,now):
+    periods=calendar_periods(now); total=progression_counts(c,uid);total['skins']=len(get_profile(c,uid)['owned'])
+    daily={k:progression_counts(c,uid,s,e) for k,(_,s,e) in periods.items()}
+    claimed=set(c.execute('SELECT reward_key,period FROM tb_progress_claims WHERE account_id=%s AND period IN (%s,%s,%s)',(uid,'all',periods['daily'][0],periods['weekly'][0])).fetchall())
+    def item(key,ja,en,group,metric,goal,coins,progress,period,title=None):
+        return dict(key=key,ja=ja,en=en,group=group,metric=metric,goal=goal,coins=coins,progress=min(goal,progress),period=period,claimed=(key,period) in claimed,title=title)
+    items=[item('login','ログイン報酬','Daily login','login','login',1,100,1,periods['daily'][0])]
+    items += [item(k,j,e,g,m,n,r,daily[g][m],periods[g][0]) for k,j,e,g,m,n,r in MISSIONS]
+    items += [item(k,j,e,'achievement',m,n,r,total[m],'all',t) for k,j,e,m,n,r,t in ACHIEVEMENTS]
+    return dict(items=items,daily=periods['daily'][2],weekly=periods['weekly'][2])
+
+def claim_progression(c,uid,m):
+    # The account lock serializes purchases, match rewards, and claims across devices.
+    get_profile(c,uid,lock=True)
+    now=int(time.time()); data=progression(c,uid,now)
+    item=next((x for x in data['items'] if x['key']==m.get('key') and x['period']==m.get('period')),None)
+    if not item:raise AccountError('reward_period')
+    if item['progress']<item['goal']:raise AccountError('reward_locked')
+    paid=0
+    if c.execute('INSERT INTO tb_progress_claims(account_id,reward_key,period,coins,claimed_at) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING coins',(uid,item['key'],item['period'],item['coins'],now)).fetchone():
+        paid=item['coins'];c.execute('UPDATE tb_accounts SET coins=coins+%s WHERE id=%s',(paid,uid))
+    return dict(profile=get_profile(c,uid),progression=progression(c,uid,now),paid=paid)
+
+def leaderboard(c,uid,m):
+    metric=m.get('metric','rating');scope=m.get('scope','all')
+    if metric not in ('rating','wins','winrate') or scope not in ('all','friends'):raise AccountError('bad_request')
+    order={'rating':'rating DESC,games DESC','wins':'wins DESC,games ASC','winrate':'(1.0*wins/games) DESC,games DESC'}[metric]
+    eligible={'rating':'rated>0','wins':'games>0','winrate':'games>=10'}[metric]
+    scope_sql='';args=()
+    if scope=='friends':
+        scope_sql='WHERE a.id=%s OR EXISTS(SELECT 1 FROM tb_friends f WHERE f.accepted=1 AND ((f.lo=%s AND f.hi=a.id) OR (f.hi=%s AND f.lo=a.id)))';args=(uid,uid,uid)
+    sql=f'''WITH totals AS (SELECT a.id,a.name,COALESCE(p.rating,1000) AS rating,COUNT(h.match_id) AS games,COALESCE(SUM(h.won),0) AS wins,COALESCE(SUM(h.ranked),0) AS rated FROM tb_accounts a LEFT JOIN tb_profiles p ON p.account_id=a.id LEFT JOIN tb_match_history h ON h.account_id=a.id {scope_sql} GROUP BY a.id,a.name,p.rating), ranked_rows AS (SELECT *,ROW_NUMBER() OVER(ORDER BY {order},id ASC) AS pos FROM totals WHERE {eligible}) SELECT id,name,rating,games,wins,rated,pos FROM ranked_rows WHERE pos<=50 OR id=%s ORDER BY pos'''
+    rows=[dict(zip(('id','name','rating','games','wins','ranked','position'),r)) for r in c.execute(sql,args+(uid,)).fetchall()]
+    return dict(rows=[r for r in rows if r['position']<=50],own=next((r for r in rows if r['id']==uid),None),metric=metric,scope=scope)
