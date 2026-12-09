@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.2' # new room rules and live resume semantics
-RELEASE='20.2'
+VERSION='20.3' # new room rules and live resume semantics
+RELEASE='20.3'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -787,7 +787,7 @@ def update_effects(r):
                     r['stats'][captive['slot']]['caughtAt']=None;r['stats'][helper['slot']]['rescues']=r['stats'][helper['slot']].get('rescues',0)+1
                     r['inputs'][captive['slot']].update(move=0,jump=False,hold=False,skill=False,ult=False)
                     event(r,'return');fx(r,*center(captive),48,'#66d8a0')
-            else:captive['rescueProgress']=0.
+            # Keep accumulated contact time when helpers move away. A new capture resets it.
     if not alive(r): r['winner']='ONI WINS!'
     elif r['ticks']>=r['limit']*60: r['winner']='RUNNER WINS!'
 
@@ -1320,7 +1320,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.2 listening',flush=True)
+        print('TAG BATTLE v20.3 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
