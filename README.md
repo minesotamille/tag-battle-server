@@ -1,3 +1,3 @@
-# TAG BATTLE v18.5 server
+# TAG BATTLE v20.6 server
 
-Replace server.py, accounts.py, social.py and requirements.txt together. Render build: pip install -r requirements.txt; start: python server.py. Keep existing DATABASE_URL, no manual SQL required. Existing accounts, coins, skins, party, friends, chat and history remain. Verify https://tag-battle-server.onrender.com/ reports v18.5 and database ready, then deploy PWA. Protocol 18, exact client/server version 18.5. Unified online matches with four humans award RP; CPU fallback is nonrated. Party entry is leader-driven and authenticated, with group seat reservations and cancellation. See source README for limitations and tests.
+Deploy all server files together to Render. Build: pip install -r requirements.txt; start: python server.py. Keep DATABASE_URL unchanged. Protocol 19, exact client/server version 20.6. Verify https://tag-battle-server.onrender.com/ before deploying PWA. No manual DB migration is needed for this release. Lobby capacity 1–4; capacity 1 adds an opposing CPU. Open seats can be joined until capacity is reached. Existing account data remains intact by design.

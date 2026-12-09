@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.5' # new room rules and live resume semantics
-RELEASE='20.5'
+VERSION='20.6' # new room rules and live resume semantics
+RELEASE='20.6'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -968,7 +968,7 @@ def send_state(r):
     r['events']=[]
 def new_input(): return dict(move=0,jump=False,hold=False,skill=False,ult=False,last=time.monotonic(),seq=0,ack=0)
 def slots(r):
-    ids=sorted(set(r['clients'])|set(r.get('reserved',{}))); return sorted(ids+[i for i in range(4) if i not in ids][:r['capacity']-len(ids)])
+    ids=sorted(set(r['clients'])|set(r.get('reserved',{}))); return sorted(ids+[i for i in range(4) if i not in ids][:max(2,r['capacity'])-len(ids)])
 def assign_roles(r,oni): r['roles']=['oni' if i==oni else 'runner' for i in range(4)]
 def invite_room(r,uid):
     return bool(r and uid and not r['closed'] and r['mode']=='room' and r['phase']=='lobby' and len(r['clients'])+len(r['reserved'])<r['capacity'] and any(r['accounts'].get(i)==uid for i in r['clients']))
@@ -1348,7 +1348,7 @@ async def handler(ws):
                     action=m.get('action'); changed=False
                     if action=='swap':
                         ids=slots(room); current=next(i for i in ids if room['roles'][i]=='oni'); assign_roles(room,ids[(ids.index(current)+1)%len(ids)]); room['random']=False; changed=True
-                    elif action=='capacity' and type(m.get('capacity')) is int and len(room['clients'])+len(room['reserved'])<=m['capacity']<=4 and m['capacity']>=2 and room['capacity']!=m['capacity']:
+                    elif action=='capacity' and type(m.get('capacity')) is int and len(room['clients'])+len(room['reserved'])<=m['capacity']<=4 and m['capacity']>=1 and room['capacity']!=m['capacity']:
                         room['capacity']=m['capacity']; changed=True
                     elif action=='difficulty' and type(m.get('difficulty')) is int and 0<=m['difficulty']<=3 and room['difficulty']!=m['difficulty']:
                         room['difficulty']=m['difficulty']; changed=True
@@ -1458,7 +1458,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.5 listening',flush=True)
+        print('TAG BATTLE v20.6 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
