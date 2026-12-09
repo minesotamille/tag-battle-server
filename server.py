@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.6' # new room rules and live resume semantics
-RELEASE='20.6'
+VERSION='20.7' # new room rules and live resume semantics
+RELEASE='20.7'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -480,8 +480,15 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
     k=a.get('character','blue');fr=support(a);goal=target_support(target);key=(task,target.get('slot',goal))
     plan=ai.get('motion'); changed=ai.get('task')!=key
     ai['task']=key
-    if plan and not changed and tick<plan['until']:
+    # Same-floor rescue/collection needs no speculative search; respond immediately.
+    if task in ('rescue','crystal') and fr>=0 and fr==goal and abs(target['y']-a['y'])<35:
+        if overlap(box(a),box(target)) and task=='rescue':return 0,False,False
+        return sign(target['x']-a['x']) if abs(target['x']-a['x'])>5 else 0,False,False
+    if plan and tick<plan['until']:
         return plan['move'],False,plan['hold']
+    # Spread expensive decisions among bots; immediate charge/rescue stops remain outside this planner.
+    if tick%3 != a.get('slot',0)%3:
+        return (plan['move'],False,plan['hold']) if plan else (0,False,False)
     history=ai.setdefault('visits',[]);history.append((a['x'],a['y']));del history[:-9]
     # If blocked for over a second, commit to a detour rather than oscillating.
     stuck=len(history)>=7 and max(distance((a['x'],a['y']),q) for q in history[-7:])<32 and distance(center(a),center(target))>75
@@ -511,7 +518,7 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
         if k in ('cyan','green') and a.get('energy',1)>.08:actions.append((d,k=='green' and a['ground'],True))
         if k!='cyan' and (a['ground'] or k=='orange' and a.get('extraJump')):actions.append((d,True,False))
     def score(c):
-        cs=support(c);ct=target_support(c)
+        ct=target_support(c)
         direct=abs(c['x']-target['x'])+1.35*abs(c['y']-target['y'])
         hops=HOPS[goal][ct] if 0<=ct<len(PLATFORMS) and 0<=goal<len(PLATFORMS) else 999
         v=direct+min(8,hops)*32
@@ -529,25 +536,26 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
     best=None
     for d,j,h in actions:
         c=dict(a);val=math.inf;risk=0
-        for n in range(36):
+        for n in range(24):
             # On a same-height target, stop rather than overshoot it.
             md=d
             if task!='escape' and d==sign(delta) and abs(c['y']-target['y'])<32 and d*(target['x']-c['x'])<3:md=0
             physics(c,md,j and n==0,h)
             if a['kind']=='runner':risk=max(risk,max(0,80-distance(center(c),center(b)))*3)
-            if n in (11,23,35):
-                v=score(c)+risk+(35-n)*.5
+            if n in (11,23):
+                v=score(c)+risk+(23-n)*.5
                 if task=='rescue' and not detour and overlap(box(c),box(target)):v-=100
                 if task=='hunt' and not detour and overlap(box(c),box(target)):v-=180
                 val=min(val,v)
         if best is None or val<best[0]:best=(val,d,j,h)
     _,d,j,h=best
     # A route that advances nothing should be replanned rather than repeat a stale jump.
-    ai['motion']=dict(move=d,hold=h,until=tick+12)
+    ai['motion']=dict(move=d,hold=h,until=tick+(30,24,21,18)[ai.get('difficulty',1)])
     return d,j,h
 
 def bot_control(r,slot):
-    a=r['actors'][slot];ai=r['botAI'][slot];level=r['difficulty'];tick=r['ticks'];b=r['b'];k=a.get('character','blue')
+    a=r['actors'][slot];ai=r['botAI'][slot];level=r.get('bot_difficulties',{}).get(slot,r['difficulty']);tick=r['ticks'];b=r['b'];k=a.get('character','blue')
+    ai['difficulty']=level
     if a['stun'] or a['knockTime']:ai.pop('motion',None);return 0,False,False
     fr=support(a);threat=distance(center(a),center(b));target=None;task='escape'
     others=[q for q in alive(r) if q is not a]
@@ -591,7 +599,7 @@ def bot_control(r,slot):
                     edge=max(0,115-min(x-35,1065-x))*1.6
                     candidates.append((min(gap,510)-cost-crowd-repeat-edge,i,x))
             if candidates:
-                _,i,x=max(candidates);goal=(i,x);ai['escape']=goal;ai['until']=tick+60;ai.pop('motion',None)
+                _,i,x=max(candidates);goal=(i,x);ai['escape']=goal;ai['until']=tick+60
         if goal and goal[0] in ACTIVE_IDS:target=dict(x=goal[1],y=PLATFORMS[goal[0]][1],size=30,ground=True,ghost=0)
     if target is None:return 0,False,False
     return cpu_motion205(a,target,ai,task,b,others,tick)
@@ -976,7 +984,7 @@ def invite_room(r,uid):
 def create_room(ws,m,now,mode='room'):
     code=f'{secrets.randbelow(1000000):06d}'
     while code in rooms: code=f'{secrets.randbelow(1000000):06d}'
-    r=dict(skill_mode='none',cd_scale=1,watchable=False,ranked=bool(m.get('ranked') is True and mode=='match'),ratings={},code=code,instance=secrets.token_hex(16),mode=mode,accounts={},clients={0:ws},player_names={0:player_name(m.get('name'),0)},player_skins={0:clean_skins(m.get('skins'))},reserved={},tokens={},leader=0,roles=['oni','runner','runner','runner'],capacity=4 if mode=='match' else 2,difficulty=1,random=False,limit=60,map='random' if mode=='match' else 'classic',updated=now,phase='queue' if mode=='match' else 'lobby',deadline=now+MATCH_WAIT,closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
+    r=dict(skill_mode='none',cd_scale=1,watchable=(mode=='room'),bot_difficulties={},ranked=bool(m.get('ranked') is True and mode=='match'),ratings={},code=code,instance=secrets.token_hex(16),mode=mode,accounts={},clients={0:ws},player_names={0:player_name(m.get('name'),0)},player_skins={0:clean_skins(m.get('skins'))},reserved={},tokens={},leader=0,roles=['oni','runner','runner','runner'],capacity=4 if mode=='match' else 2,difficulty=1,random=False,limit=60,map='random' if mode=='match' else 'classic',updated=now,phase='queue' if mode=='match' else 'lobby',deadline=now+MATCH_WAIT,closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
     rooms[code]=r
     return r
 
@@ -1035,7 +1043,7 @@ def room_skin205(r,i):
 def room_skins205(r):return {i:room_skin205(r,i) for i in slots(r)}
 def publish(r,notice=''):
     for slot,ws in r['clients'].items():
-        broadcast([ws],pack(dict(type='lobby',playerClasses={i:room_class(r,i) for i in slots(r)},skillMode=r.get('skill_mode','all'),cdScale=r.get('cd_scale',1),watchable=r.get('watchable',False),code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),playerNames=r.get('player_names',{}),playerSkins=room_skins205(r),reserved=list(r.get('reserved',{})),slots=slots(r),difficulty=r['difficulty'],roles=r['roles'],random=r['random'],limit=r['limit'],map=r.get('map','classic'),capacity=r['capacity'],ready=slot in r['ready'],readyPlayers=list(r['ready']),allReady=not r.get('reserved') and all(i in r['ready'] for i in r['clients'] if i!=r['leader']),revision=r['revision'],notice=notice,loadout=r['loadouts'][slot])))
+        broadcast([ws],pack(dict(type='lobby',playerClasses={i:room_class(r,i) for i in slots(r)},skillMode=r.get('skill_mode','all'),cdScale=r.get('cd_scale',1),watchable=True,botDifficulties={i:r.get('bot_difficulties',{}).get(i,r['difficulty']) for i in slots(r) if i not in r['clients'] and i not in r.get('reserved',{})},code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),playerNames=r.get('player_names',{}),playerSkins=room_skins205(r),reserved=list(r.get('reserved',{})),slots=slots(r),difficulty=r['difficulty'],roles=r['roles'],random=r['random'],limit=r['limit'],map=r.get('map','classic'),capacity=r['capacity'],ready=slot in r['ready'],readyPlayers=list(r['ready']),allReady=not r.get('reserved') and all(i in r['ready'] for i in r['clients'] if i!=r['leader']),revision=r['revision'],notice=notice,loadout=r['loadouts'][slot])))
 def begin(r,rematch=False):
     if r.get('mode')=='match':
         r['match_id']=secrets.token_hex(16);r['paid_rewards']={};r['reward_pending']=False;r['reward_failed']=False
@@ -1172,11 +1180,11 @@ async def spectate(ws):
         uid=await db_call(social.watch_identity,token,other)
         if uid in WATCHERS or len(WATCHERS)>=20:raise accounts.AccountError('busy')
         if any(uid in r['accounts'].values() for r in rooms.values() if not r['closed'] and r['phase']!='result'):raise accounts.AccountError('watch_busy')
-        r=next((r for r in rooms.values() if r['mode']=='room' and r.get('watchable') and r['phase']=='playing' and any(r['accounts'].get(i)==other for i in r['clients'])),None)
+        r=next((r for r in rooms.values() if r['mode']=='room' and r['phase']=='playing' and any(r['accounts'].get(i)==other for i in r['clients'])),None)
         if not r:raise accounts.AccountError('watch_unavailable')
         WATCHERS[uid]=ws;round_id=r['round'];checked=time.monotonic()
         await send(ws,dict(type='watch_start',map=r['active_map']))
-        while not r['closed'] and r['round']==round_id and r['phase'] in ('playing','result') and r.get('watchable') and any(r['accounts'].get(i)==other for i in r['clients']):
+        while not r['closed'] and r['round']==round_id and r['phase'] in ('playing','result') and any(r['accounts'].get(i)==other for i in r['clients']):
             if any(uid in q['accounts'].values() for q in rooms.values() if not q['closed'] and q['phase']!='result'):break
             if time.monotonic()-checked>=10:
                 await db_call(social.watch_identity,token,other);checked=time.monotonic()
@@ -1353,7 +1361,8 @@ async def handler(ws):
                     elif action=='difficulty' and type(m.get('difficulty')) is int and 0<=m['difficulty']<=3 and room['difficulty']!=m['difficulty']:
                         room['difficulty']=m['difficulty']; changed=True
                     elif action=='random': room['random']=not room['random']; changed=True
-                    elif action=='watchable': room['watchable']=not room['watchable']; changed=True
+                    elif action=='botdifficulty' and type(m.get('slot')) is int and m['slot'] in slots(room) and m['slot'] not in room['clients'] and m['slot'] not in room['reserved'] and type(m.get('difficulty')) is int and 0<=m['difficulty']<=3:
+                        room.setdefault('bot_difficulties',{})[m['slot']]=m['difficulty'];changed=True
                     elif action=='limit' and type(m.get('limit')) is int and m['limit'] in (30,45,60,90,120,180) and room['limit']!=m['limit']:
                         room['limit']=m['limit']; changed=True
                     elif action=='map' and isinstance(m.get('map'),str) and m['map'] in (*MAPS,'random') and room.get('map')!=m['map']:
@@ -1458,7 +1467,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.6 listening',flush=True)
+        print('TAG BATTLE v20.7 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
