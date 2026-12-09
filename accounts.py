@@ -106,10 +106,36 @@ def rating(c,uid):
 def profile(row):
     return dict(id=row[0],name=row[1],coins=row[2],owned=json.loads(row[3]),equipped=json.loads(row[4]))
 
+CLASSES={'blue':0,'cyan':5000,'green':5000,'yellow':4000,'purple':3000,'orange':4000,'pink':4000}
+LEVEL_COST=(500,1000,1500,2000,3000,4000,5000,7000,10000)
+SCHEMA += ("CREATE TABLE IF NOT EXISTS tb_characters (account_id TEXT PRIMARY KEY REFERENCES tb_accounts(id) ON DELETE CASCADE, data TEXT NOT NULL)",)
+def class_data(c,uid):
+    row=c.execute('SELECT data FROM tb_characters WHERE account_id=%s',(uid,)).fetchone()
+    return json.loads(row[0]) if row else dict(selected='blue',owned={'blue':dict(level=1,xp=0)})
+def save_classes(c,uid,d):
+    c.execute('INSERT INTO tb_characters(account_id,data) VALUES(%s,%s) ON CONFLICT(account_id) DO UPDATE SET data=excluded.data',(uid,json.dumps(d)))
+def change_class(c,uid,m):
+    p=get_profile(c,uid,lock=True);d=p['characters'];k=m.get('character');action=m['action']
+    if not isinstance(k,str) or k not in CLASSES:raise AccountError('character')
+    cost=0
+    if action=='character_buy':
+        if k not in d['owned']:cost=CLASSES[k];d['owned'][k]=dict(level=1,xp=0)
+        d['selected']=k
+    elif action=='character_equip':
+        if k not in d['owned']:raise AccountError('character')
+        d['selected']=k
+    elif action=='character_upgrade':
+        if k not in d['owned']:raise AccountError('character')
+        v=d['owned'][k];lv=v['level']
+        if lv>=10 or v['xp']<lv*100:raise AccountError('xp')
+        cost=LEVEL_COST[lv-1];v['xp']-=lv*100;v['level']+=1
+    if p['coins']<cost:raise AccountError('coins')
+    c.execute('UPDATE tb_accounts SET coins=coins-%s WHERE id=%s',(cost,uid));save_classes(c,uid,d)
+    return dict(profile=get_profile(c,uid))
 def get_profile(c,uid,lock=False):
     row=c.execute('SELECT id,name,coins,owned,equipped FROM tb_accounts WHERE id=%s'+(' FOR UPDATE' if lock else ''),(uid,)).fetchone()
     if not row: raise AccountError('auth_required')
-    p=profile(row); icon=c.execute('SELECT icon FROM tb_profiles WHERE account_id=%s',(uid,)).fetchone(); p['icon']=icon[0] if icon else 'nige'; return p
+    p=profile(row); icon=c.execute('SELECT icon FROM tb_profiles WHERE account_id=%s',(uid,)).fetchone(); p['icon']=icon[0] if icon else 'nige'; p['characters']=class_data(c,uid); return p
 
 def auth(c,token):
     if not valid_token(token): raise AccountError('auth_required')
@@ -166,6 +192,7 @@ def request(m):
             c.execute('DELETE FROM tb_sessions WHERE token=%s',(digest(m['token']),)); return {}
         p=get_profile(c,uid,lock=action in ('buy','equip','rename'))
         if action=='profile': return dict(profile=p)
+        if action in ('character_buy','character_equip','character_upgrade'):return change_class(c,uid,m)
         if action=='public_profile':return dict(public=dict(public_profile(c,uid),titles=earned_titles(c,uid)))
         if action=='save_public':
             get_profile(c,uid,lock=True);return dict(public=dict(save_public(c,uid,m),titles=earned_titles(c,uid)),profile=get_profile(c,uid))
@@ -198,6 +225,10 @@ def award(match_id,awards,records=None):
         for slot,uid,coins in sorted(awards,key=lambda v:v[1]):
             if c.execute('INSERT INTO tb_rewards(match_id,account_id,coins) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING RETURNING coins',(match_id,uid,coins)).fetchone():
                 c.execute('UPDATE tb_accounts SET coins=coins+%s WHERE id=%s',(coins,uid))
+                v=(records or {}).get(slot,{})
+                if v.get('character') in CLASSES and v.get('xp',0)>0:
+                    d=class_data(c,uid);k=v['character']
+                    if k in d['owned']:d['owned'][k]['xp']+=int(v['xp']);save_classes(c,uid,d)
             if records and slot in records:
                 v=records[slot];get_profile(c,uid,lock=True);old=rating(c,uid);delta=max(0,old+(25 if v['won'] else -25))-old if v['ranked'] else 0
                 if c.execute('INSERT INTO tb_match_history(match_id,account_id,played,role,won,points,ranked,delta,map) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING match_id',(match_id,uid,v['played'],v['role'],int(v['won']),coins,int(v['ranked']),delta,v['map'])).fetchone() and v['ranked']:
@@ -205,7 +236,7 @@ def award(match_id,awards,records=None):
             p=get_profile(c,uid)
             actual=c.execute('SELECT coins FROM tb_rewards WHERE match_id=%s AND account_id=%s',(match_id,uid)).fetchone()[0]
             row=c.execute('SELECT delta,ranked FROM tb_match_history WHERE match_id=%s AND account_id=%s',(match_id,uid)).fetchone() if records else None
-            result[slot]=dict(id=match_id,coins=actual,balance=p['coins'],account=uid,rating=rating(c,uid),delta=row[0] if row else 0,rated=bool(row and row[1]))
+            result[slot]=dict(id=match_id,coins=actual,balance=p['coins'],account=uid,rating=rating(c,uid),delta=row[0] if row else 0,rated=bool(row and row[1]),characters=p['characters'],xp=(records or {}).get(slot,{}).get('xp',0))
     return result
 
 # v18.10 progression. All quantities and calendar boundaries are server-authoritative.

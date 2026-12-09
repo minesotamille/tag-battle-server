@@ -4,9 +4,9 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='19.0' # new room rules and live resume semantics
-RELEASE='19.0'
-PROTOCOL=18
+VERSION='20.0' # new room rules and live resume semantics
+RELEASE='20.0'
+PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
 DB_READY=False
@@ -50,7 +50,7 @@ async def db_init_loop():
 def account_rate(ws,m):
     now=time.monotonic(); action=m.get('action'); sensitive=action in ('register','login','recover')
     if not sensitive:
-        if action not in ('claim_all','claim_progression','replay_list','replay_view','save_public','buy','equip'):return True
+        if action not in ('claim_all','claim_progression','replay_list','replay_view','save_public','buy','equip','character_buy','character_equip','character_upgrade'):return True
         token=m.get('token')
         if not accounts.valid_token(token):return False
         key=('action',accounts.digest(token));q=AUTH_LIMITS.setdefault(key,deque())
@@ -153,7 +153,7 @@ def clean_skins(value):
 RECONNECT_SECONDS=60
 REPLAY_MAX_FRAMES=1801
 MATCH_WAIT=30
-MATCH_SELECT=15
+MATCH_SELECT=5
 def player_name(value,slot):
     if not isinstance(value,str): value=''
     value=''.join(c for c in value if not (ord(c)<32 or 127<=ord(c)<=159 or 0x202a<=ord(c)<=0x202e or 0x2066<=ord(c)<=0x2069 or 0xd800<=ord(c)<=0xdfff)).strip()[:16]
@@ -290,9 +290,25 @@ def safe(a):
     a['x'],a['y']=best[1:]; a['ground']=a['vy']>=0 and any(abs(t-a['y'])<.01 and a['x']+h>l and a['x']-h<l+w for l,t,w,k in TOPS)
     if a['ground'] or a['y']!=y: a['vy']=0
 
-def physics(a, direction, jump):
+def class_speed(a,d):
+    k=a.get('character','blue');lv=a.get('level',1);g=a.get('energy',1.)
+    if k=='yellow':
+        g=clamp(g+DT*((.26+.012*(lv-1)) if not d and a['ground'] else -.18 if d else 0),0,1);a['energy']=g
+        return .75+.5*g
+    return {'purple':.95+.003*(lv-1),'orange':.96,'pink':.95,'blue':1+.003*(lv-1)}.get(k,1)
+def class_wall(a):
+    h=a['size']/2
+    return a['x']<=20+h+.5 or a['x']>=1080-h-.5 or any(a['y']-a['size']<t+k and a['y']>t and min(abs(a['x']+h-l),abs(a['x']-h-l-w))<1 for l,t,w,k in solid_walls(a))
+def physics(a, direction, jump, hold=False):
+    k=a.get('character','blue');lv=a.get('level',1)
+    if a.get('caught'):return
+    if a['ground']:
+        if k in ('cyan','green'):a['energy']=1.
+        if k=='orange':a['extraJump']=1
+    special=k in ('cyan','green') and (hold or jump)
+    mult=class_speed(a,direction)
     was_shield=a.get('shield',0)
-    for k in ('slow','boost','ghost','wrap','resize','stun','shield','shieldSlow','mushBuff','hallucination','tagGrace','anchorShow'): a[k]=max(0,a.get(k,0)-DT)
+    for timer in ('slow','boost','ghost','wrap','resize','stun','shield','shieldSlow','mushBuff','hallucination','tagGrace','anchorShow'): a[timer]=max(0,a.get(timer,0)-DT)
     if was_shield>0 and a['shield']<=1e-8: a['shield']=0; a['shieldSlow']=BALANCE['shieldPenalty']
     if direction: a['face']=sign(direction)
     if not a['resize'] and a['size']!=30:
@@ -303,15 +319,15 @@ def physics(a, direction, jump):
         t=min(DT,a['knockTime']); travel=a['knock']*t; a['knockTime']=max(0,a['knockTime']-t)
         if not a['knockTime']: a['knock']=0
     if not a['stun'] and not a.get('anchorPull'):
-        speed=300*(BALANCE['speedMultiplier'] if a['boost'] else 1)*(BALANCE['slowMultiplier'] if a['slow'] else 1)*(BALANCE['shieldPenaltySpeed'] if a['shieldSlow'] else 1)
-        if not mushroom_pass(a) and support(a) in RULES.get(ACTIVE_MAP,{}).get('ice',[]):
+        speed=240*mult*(BALANCE['speedMultiplier'] if a['boost'] else 1)*(BALANCE['slowMultiplier'] if a['slow'] else 1)*(BALANCE['shieldPenaltySpeed'] if a['shieldSlow'] else 1)
+        if k!='purple' and not mushroom_pass(a) and support(a) in RULES.get(ACTIVE_MAP,{}).get('ice',[]):
             a['slide']=clamp(a.get('slide',0)+direction*speed*7*DT if direction else a.get('slide',0)*math.exp(-2.6*DT),-speed*1.08,speed*1.08)
             if abs(a['slide'])<4: a['slide']=0
             travel+=a['slide']*DT
         else: a['slide']=0; travel+=direction*speed*DT
-        if jump and (not a['slow'] or a['kind']=='runner') and (a['ground'] or a.get('airJump')):
-            if not a['ground']: a['airJump']=max(0,a.get('airJump',0)-1)
-            a['vy']=-650*(BALANCE['mushroomJump'] if mushroom_pass(a) else 1); a['ground']=False
+        if k!='cyan' and jump and (not a['slow'] or a['kind']=='runner') and (a['ground'] or a.get('airJump') or (k=='orange' and a.get('extraJump',1))):
+            if not a['ground']: a['airJump']=max(0,a.get('airJump',0)-1);a['extraJump']=0
+            a['vy']=-650*({'green':.78,'orange':(.83+.012*(lv-1)) if not a['ground'] else .92}.get(k,1))*(BALANCE['mushroomJump'] if mushroom_pass(a) else 1); a['ground']=False
     if a.get('dash',0)>0:
         travel=a.get('dashDir',1)*BALANCE['dashSpeed']*min(DT,a['dash']); a['dash']=max(0,a['dash']-DT)
         if a['dash']<1e-8: a['dash']=0; a['tagGrace']=max(a['tagGrace'],DT)
@@ -336,6 +352,8 @@ def physics(a, direction, jump):
     if (a['x']==margin and a['slide']<0) or (a['x']==1100-margin and a['slide']>0): a['slide']=0
     if (a['x']==margin and a['knock']<0) or (a['x']==1100-margin and a['knock']>0): a['knock']=a['knockTime']=a['slide']=0
     if a.get('anchorPull') and (abs(a['x']-a['anchorEnd'])<1e-6 or abs(a['x']-oldx-travel)>1e-6): a['anchorPull']=0; a['anchorShow']=min(a['anchorShow'],.12)
+    if special and a.get('energy',1)>0 and (a.get('character')=='cyan' or class_wall(a)):
+        a['energy']=max(0,a.get('energy',1)-DT/(1.8+.08*(lv-1)));a['vy']=(-185 if a.get('character')=='cyan' else -220)-1350*DT
     old=a['y']; a['vy']=min(900,a['vy']+1350*(BALANCE['shrinkGravity'] if a['kind']=='runner' and a['size']<30 else 1)*DT); a['y']+=a['vy']*DT; a['ground']=False
     def vertical_metric(p):
         l,t,w,k=p
@@ -461,6 +479,12 @@ def bot_control(r,slot):
             if (names[2]=='Speed' and d>65) or (names[2]=='Mine' and (any(point_rect_dist((m['rect'][0]+m['rect'][2])/2,(m['rect'][1]+m['rect'][3])/2,box(q))<=MINE_RADIUS for m in r['mines'] for q in alive(r)) if len(r['mines'])==3 else d<240)) or (names[2]=='Recall' and (d<250 if not r['recall'] else r['recall']['t']<BALANCE['recallTime']-.3 and distance(center(target),(r['recall']['x'],r['recall']['y']-a['size']/2))+60<d)) or (names[2]=='Anchor' and d<BALANCE['anchorRange'] and abs(a['y']-target['y'])<45) or names[2]=='OniMushroom': activate(r,slot,2)
             if names[3]=='Clone' or (names[3]=='Giant' and d<150) or (names[3]=='Blast' and d<180) or (names[3]=='Blockade' and d<180): activate(r,slot,3)
     else:
+        captives=[q for q in r['actors'].values() if q.get('caught') and q.get('rescues',0)<1 and distance(center(q),center(b))>105]
+        if captives and distance(center(a),center(b))>120:
+            q=min(captives,key=lambda q:distance(center(q),center(a)))
+            if distance(center(q),center(a))<280:
+                if overlap(box(a),box(q)):return 0,False
+                return clone_control(dict(clone=a,a=q,cloneAI=ai))
         d=distance(center(a),center(b)); names=r['ability_names'][slot]
         if (tick+ai.get('skill_phase',0))%[45,24,12,6][level]==0:
             if names[0]=='DashThrough': a['face']=sign(a['x']-b['x']) or a['face']
@@ -738,11 +762,25 @@ def update_effects(r):
     new_effects(r)
     for a in runners:
         if can_tag(a,b) and not shield_contact(r,a,b):
-            a['caught']=True; a['ghost']=0; event(r,'tag'); r['fx'].append(dict(kind='capture',x=center(a)[0],y=center(a)[1],r=64,t=.65,color=RED));
+            a['caught']=True; a['tele']+=1; a['rescueNeed']=1.5+.03*(b.get('level',1)-1) if b.get('character')=='pink' else 1.2; a['rescueProgress']=0.;a['ghost']=0; event(r,'tag'); r['fx'].append(dict(kind='capture',x=center(a)[0],y=center(a)[1],r=64,t=.65,color=RED));
             if a['slot'] in r.get('stats',{}): r['stats'][a['slot']]['caughtAt']=r['ticks']/60
         elif r['clone'] and can_tag(a,r['clone']):
             if not shield_contact(r,a,r['clone']): a['stun']=max(a['stun'],BALANCE['cloneStun'])
             r['clone']=None; r['cloneTime']=0; fx(r,*center(a),45,RED); event(r,'cloneHit')
+    # A captive is visible, immobile and can be rescued once by a teammate.
+    # All captives lose immediately, before any rescue can complete.
+    if alive(r):
+        for captive in (q for q in r['actors'].values() if q.get('caught') and q.get('rescues',0)<1):
+            helpers=[q for q in alive(r) if q['slot'] not in r.get('departed',set()) and overlap(box(q),box(captive)) and not embedded_in_stage(q) and not embedded_in_stage(captive) and not any(max(box(q)[0],box(captive)[0])<l+w and min(box(q)[2],box(captive)[2])>l and ((q['y']-q['size']/2<t)!=(captive['y']-captive['size']/2<t)) for i,(l,t,w,h) in enumerate(PLATFORMS) if i in ACTIVE_IDS and i in RULES.get(ACTIVE_MAP,{}).get('oneWay',[]))]
+            if helpers:
+                helper=max(helpers,key=lambda q: (q.get('character')=='pink',q.get('level',1)))
+                captive['rescueProgress']+=DT*(1.5+.04*(helper.get('level',1)-1) if helper.get('character')=='pink' else 1.)
+                if captive['rescueProgress']>=captive.get('rescueNeed',1.2):
+                    captive.update(caught=False,rescues=1,rescueProgress=0.,tagGrace=2.,vy=0.,energy=1.);captive['tele']+=1
+                    r['stats'][captive['slot']]['caughtAt']=None;r['stats'][helper['slot']]['rescues']=r['stats'][helper['slot']].get('rescues',0)+1
+                    r['inputs'][captive['slot']].update(move=0,jump=False,hold=False,skill=False,ult=False)
+                    event(r,'return');fx(r,*center(captive),48,'#66d8a0')
+            else:captive['rescueProgress']=0.
     if not alive(r): r['winner']='ONI WINS!'
     elif r['ticks']>=r['limit']*60: r['winner']='RUNNER WINS!'
 
@@ -765,14 +803,14 @@ def result_rows(r):
         move=math.floor((v['distance']+1e-7)/BALANCE['scoreDistanceUnit'])
         if runner:
             duration=survived[i]
-            points=move+math.floor(duration+1e-7)*BALANCE['scoreSurvive']+int(escaped)*BALANCE['scoreEscape']+victory_bonus+min(v['nearTicks'],round(duration*60))//60*BALANCE['scoreNear']
+            points=move+100*v.get('rescues',0)+math.floor(duration+1e-7)*BALANCE['scoreSurvive']+int(escaped)*BALANCE['scoreEscape']+victory_bonus+min(v['nearTicks'],round(duration*60))//60*BALANCE['scoreNear']
             # Survival time determines rank; equal times share a rank. Surviving beats a final-tick capture.
             rank=1+sum((r['stats'][j]['caughtAt'] is None,survived[j])>(v['caughtAt'] is None,duration) for j in runners)
         else:
             duration=None; rank=None
             points=move+caught*BALANCE['scoreCatch'+str(len(runners))]
             if r['winner']=='ONI WINS!' and caught==len(runners): points+=math.floor(max(0,r['limit']-elapsed)+1e-7)*BALANCE['scoreRemaining']
-        rows.append(dict(slot=i,role=a['kind'],skin=a.get('skin','oni' if a['kind']=='oni' else 'nige'),bot=a.get('bot',False),name=('CPU '+str(i+1) if a.get('bot') else r.get('player_names',{}).get(i,player_name('',i))),skill=v['skill'],ult=v['ult'],caughtAt=v['caughtAt'],survival=duration,escaped=escaped,rank=rank,points=points,victoryBonus=victory_bonus,caught=caught if not runner else None))
+        rows.append(dict(slot=i,role=a['kind'],skin=a.get('skin','oni' if a['kind']=='oni' else 'nige'),bot=a.get('bot',False),name=('CPU '+str(i+1) if a.get('bot') else r.get('player_names',{}).get(i,player_name('',i))),character=a.get('character','blue'),rescues=v.get('rescues',0),skill=v['skill'],ult=v['ult'],caughtAt=v['caughtAt'],survival=duration,escaped=escaped,rank=rank,points=points,victoryBonus=victory_bonus,caught=caught if not runner else None))
     return rows
 
 def match_reward(r,slot):
@@ -782,7 +820,7 @@ def match_reward(r,slot):
 def state(r,slot):
     role=r['roles'][slot]; self_actor=r['actors'][slot]; oni=r['oni_slot']; runners=[a for a in r['actors'].values() if a['kind']=='runner']
     def masked(a):
-        if a.get('caught') or (role=='oni' and not ghost_visible(a,r['b']) and not r['winner']): return dict(kind='runner',hidden=True,caught=bool(a.get('caught')),size=a['size'],slot=a['slot'],bot=a.get('bot',False))
+        if (role=='oni' and not ghost_visible(a,r['b']) and not r['winner']): return dict(kind='runner',hidden=True,caught=bool(a.get('caught')),size=a['size'],slot=a['slot'],bot=a.get('bot',False))
         return a
     primary=self_actor if role=='runner' else runners[0]
     runner_slot=primary['slot']; names=r['ability_names'][runner_slot][:2]+r['ability_names'][oni][2:]; cd=r['cooldowns'][runner_slot][:2]+r['cooldowns'][oni][2:]
@@ -790,7 +828,7 @@ def state(r,slot):
     # Publish direction only for actors whose coordinates are already visible.
     motion={a['slot']:r['inputs'][a['slot']]['move'] for a in [r['b'],*runners] if a is r['b'] or not masked(a).get('hidden')}
     # Only the recipient's own input acknowledgements are needed by prediction.
-    return dict(type='state',playerNames=r['player_names'],ranked=r.get('ranked',False),canRematch=bool(r.get('mode')=='match' and not r.get('ranked') and not r.get('reserved') and len(r['clients'])>=2 and len(r['clients'])==sum(not a['bot'] for a in r['actors'].values())),mode=r.get('mode','room'),you=slot,reward=match_reward(r,slot),rewardPending=bool(r.get('reward_pending')),rewardFailed=bool(r.get('reward_failed')),map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],results=result_rows(r) if r['winner'] else None,tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},motion=motion,names=names,cd=cd,cdmax=[ability_cd(n,i)*r.get('cd_scale',1) for i,n in enumerate(names)],mineCDMax=r.get('mineCDMax',5)*r.get('cd_scale',1),skillMode=r.get('skill_mode','all'),reserved=list(r['reserved']),roomRematch=not r['reserved'] and not r.get('departed') and len(r['clients'])==sum(not a['bot'] for a in r['actors'].values()),startIn=max(0,r['start']-time.monotonic()),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
+    return dict(type='state',playerNames=r['player_names'],ranked=r.get('ranked',False),canRematch=bool(r.get('mode')=='match' and not r.get('ranked') and not r.get('reserved') and len(r['clients'])>=2 and len(r['clients'])==sum(not a['bot'] for a in r['actors'].values())),mode=r.get('mode','room'),you=slot,reward=match_reward(r,slot),rewardPending=bool(r.get('reward_pending')),rewardFailed=bool(r.get('reward_failed')),map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],results=result_rows(r) if r['winner'] else None,tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},hold=inp.get('hold',False),motion=motion,names=names,cd=cd,cdmax=[ability_cd(n,i)*r.get('cd_scale',1) for i,n in enumerate(names)],mineCDMax=r.get('mineCDMax',5)*r.get('cd_scale',1),skillMode=r.get('skill_mode','all'),reserved=list(r['reserved']),roomRematch=not r['reserved'] and not r.get('departed') and len(r['clients'])==sum(not a['bot'] for a in r['actors'].values()),startIn=max(0,r['start']-time.monotonic()),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
 def send_state(r):
     for slot,ws in list(r['clients'].items()):
         transport=getattr(ws,'transport',None)
@@ -800,7 +838,7 @@ def send_state(r):
         if pending>65536 and not r['winner'] and not r['events']:continue
         broadcast([ws],pack(state(r,slot)))
     r['events']=[]
-def new_input(): return dict(move=0,jump=False,skill=False,ult=False,last=time.monotonic(),seq=0,ack=0)
+def new_input(): return dict(move=0,jump=False,hold=False,skill=False,ult=False,last=time.monotonic(),seq=0,ack=0)
 def slots(r):
     ids=sorted(set(r['clients'])|set(r.get('reserved',{}))); return sorted(ids+[i for i in range(4) if i not in ids][:r['capacity']-len(ids)])
 def assign_roles(r,oni): r['roles']=['oni' if i==oni else 'runner' for i in range(4)]
@@ -810,7 +848,7 @@ def invite_room(r,uid):
 def create_room(ws,m,now,mode='room'):
     code=f'{secrets.randbelow(1000000):06d}'
     while code in rooms: code=f'{secrets.randbelow(1000000):06d}'
-    r=dict(skill_mode='all',cd_scale=1,watchable=False,ranked=bool(m.get('ranked') is True and mode=='match'),ratings={},code=code,instance=secrets.token_hex(16),mode=mode,accounts={},clients={0:ws},player_names={0:player_name(m.get('name'),0)},player_skins={0:clean_skins(m.get('skins'))},reserved={},tokens={},leader=0,roles=['oni','runner','runner','runner'],capacity=4 if mode=='match' else 2,difficulty=1,random=False,limit=60,map='random' if mode=='match' else 'classic',updated=now,phase='queue' if mode=='match' else 'lobby',deadline=now+MATCH_WAIT,closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
+    r=dict(skill_mode='none',cd_scale=1,watchable=False,ranked=bool(m.get('ranked') is True and mode=='match'),ratings={},code=code,instance=secrets.token_hex(16),mode=mode,accounts={},clients={0:ws},player_names={0:player_name(m.get('name'),0)},player_skins={0:clean_skins(m.get('skins'))},reserved={},tokens={},leader=0,roles=['oni','runner','runner','runner'],capacity=4 if mode=='match' else 2,difficulty=1,random=False,limit=60,map='random' if mode=='match' else 'classic',updated=now,phase='queue' if mode=='match' else 'lobby',deadline=now+MATCH_WAIT,closed=False,ready=set(),revision=0,round=0,votes=set(),loadouts=[[0,0,0,0] for _ in range(4)])
     rooms[code]=r
     return r
 
@@ -863,6 +901,7 @@ def begin(r,rematch=False):
         if r['random']: assign_roles(r,secrets.choice(slots(r)))
         for i in slots(r):
             if i not in r['clients']: r['loadouts'][i]=[secrets.randbelow(len(group)) for group in CHOICES]
+    r['skill_mode']='none';r['cd_scale']=1
     r['replay_id']=secrets.token_hex(16);r['replay_frames']=[];r['replay_events']=[];r['replay_members']=[uid for uid in r['accounts'].values() if uid];r['departed']=set()
     set_map(r['active_map'])
     oni=next(i for i in slots(r) if r['roles'][i]=='oni'); runners=[i for i in slots(r) if i!=oni]
@@ -876,6 +915,8 @@ def begin(r,rematch=False):
     for a in actors.values(): a['y']=680; safe(a)
     for i,a in actors.items():
         a['bot']=i not in r['clients']
+        info=r.get('player_classes',{}).get(i,{}) if not a['bot'] else {}; k=info.get('selected','blue'); lv=info.get('owned',{}).get(k,{}).get('level',1)
+        a.update(character=k if k in accounts.CLASSES else 'blue',level=max(1,min(10,lv)),energy=1.,extraJump=1,rescues=0,rescueProgress=0.)
         a['skin']=clean_skins(r.get('player_skins',{}).get(i) if not a['bot'] else None)[a['kind']]
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
     r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],mineCDMax=5,fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None,anchorTarget=None)
@@ -893,7 +934,7 @@ def detach(r,slot,ws,voluntary=False):
     if voluntary and uid in r.get('party_leaders',{}) and r['phase'] in ('queue','select','recover','lobby'):
         cancel_party(r,r['party_leaders'][uid]);return
     if r['phase']=='playing':
-        r['inputs'][slot].update(move=0,jump=False,skill=False,ult=False,last=0)
+        r['inputs'][slot].update(move=0,jump=False,hold=False,skill=False,ult=False,last=0)
         if voluntary:
             r['tokens'].pop(slot,None);r['reserved'].pop(slot,None);r['departed'].add(slot)
         else:r['reserved'][slot]=time.monotonic()+RECONNECT_SECONDS
@@ -969,7 +1010,7 @@ def remove_room(r,reason):
 # ---------------------------------------------------------------------------
 WATCHERS={}
 def watch_frame(r):
-    actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime')}) for i,a in r['actors'].items()]
+    actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),character=a.get('character'),rescues=a.get('rescues',0),rescueProgress=a.get('rescueProgress',0),rescueNeed=a.get('rescueNeed',1.2),energy=a.get('energy',1),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime')}) for i,a in r['actors'].items()]
     return dict(type='watch_state',map=r['active_map'],tick=r['ticks'],elapsed=round(r['ticks']/60,3),limit=r['limit'],winner=r['winner'],actors=actors,shots=[dict(x=round(x['x'],1),y=round(x['y'],1)) for x in r['shots']],fx=r['fx'][:16],blockades=r['blockades'][:8],events=r['events'][:16])
 
 async def persist_replay(data):
@@ -1084,7 +1125,7 @@ async def handler(ws):
                     await send(ws,dict(type='error',reason='party_cancelled'));continue
                 room=target;slot=room['party_pending'].pop(uid);PARTY_MOVES.pop(uid,None)
                 room['reserved'].pop(slot,None);room['clients'][slot]=ws
-                room['player_names'][slot]=account['name'];room['player_skins'][slot]=clean_skins(account['equipped'])
+                room['player_names'][slot]=account['name'];room['player_skins'][slot]=clean_skins(account['equipped']);room.setdefault('player_classes',{})[slot]=account.get('characters',{})
                 await issue_session(room,slot,ws)
                 if room['closed']:continue
                 if room['mode']=='match':
@@ -1122,12 +1163,13 @@ async def handler(ws):
                     room=target;slot=next(i for i in range(4) if i not in room['clients'] and i not in room['reserved']);room['clients'][slot]=ws
                     room['player_names'][slot]=player_name(m.get('name'),slot);room['player_skins'][slot]=clean_skins(m.get('skins'));room['loadouts'][slot]=[0,0,0,0]
                 room['accounts'][slot]=uid
+                room.setdefault('player_classes',{})[slot]=account.get('characters',{}) if account else {}
                 if typ=='match':room['ratings'][slot]=next(p['rating'] for p in members if p['id']==uid)
                 if others:
                     pending=room.setdefault('party_pending',{});leaders=room.setdefault('party_leaders',{});leaders[uid]=uid
                     for p in others:
                         i=next(i for i in range(4) if i not in room['clients'] and i not in room['reserved']);pid=p['id'];pending[pid]=i;leaders[pid]=uid
-                        room['reserved'][i]=now+45;room['accounts'][i]=pid;room['player_names'][i]=p['name'];room['player_skins'][i]=clean_skins(p['equipped']);room['loadouts'][i]=[0,0,0,0]
+                        room['reserved'][i]=now+45;room['accounts'][i]=pid;room.setdefault('player_classes',{})[i]=p.get('characters',{});room['player_names'][i]=p['name'];room['player_skins'][i]=clean_skins(p['equipped']);room['loadouts'][i]=[0,0,0,0]
                         if typ=='match':room['ratings'][i]=p['rating']
                         PARTY_MOVES[pid]=(room['code'],room['instance'],now+45)
                     if typ=='match':room['deadline']=now+MATCH_WAIT
@@ -1165,7 +1207,7 @@ async def handler(ws):
                     elif action=='random': room['random']=not room['random']; changed=True
                     elif action=='watchable': room['watchable']=not room['watchable']; changed=True
                     elif action=='skillmode' and m.get('value') in ('all','normal','none'):
-                        room['skill_mode']=m['value'];changed=True
+                        room['skill_mode']='none';changed=True
                     elif action=='cdscale' and type(m.get('value')) in (int,float) and m['value'] in (.5,1,2):
                         room['cd_scale']=m['value'];changed=True
                     elif action=='limit' and type(m.get('limit')) is int and m['limit'] in (30,45,60,90,120,180) and room['limit']!=m['limit']:
@@ -1182,7 +1224,7 @@ async def handler(ws):
             elif phase=='playing' and typ=='input' and m.get('round')==room['round']:
                 d=m.get('move'); seq=m.get('seq'); inp=room['inputs'][slot]
                 if not room['actors'][slot].get('caught') and type(d) is int and d in (-1,0,1) and type(seq) is int and inp['seq']<seq<2**31:
-                    inp['move']=d; inp['last']=now; inp['seq']=seq; inp['jump']|=m.get('jump') is True and now>=room['start']; inp['skill']|=m.get('skill') is True and now>=room['start']; inp['ult']|=m.get('ult') is True and now>=room['start']
+                    inp['move']=d; inp['last']=now; inp['seq']=seq; inp['hold']=m.get('hold') is True; inp['jump']|=m.get('jump') is True and now>=room['start']; inp['skill']=inp['ult']=False
             elif phase=='result' and m.get('round')==room['round']:
                 if typ=='lobby': lobby(room,'back')
                 elif typ=='rematch' and not room['reserved'] and not room.get('departed') and len(room['clients'])==sum(not a['bot'] for a in room['actors'].values()):
@@ -1215,7 +1257,7 @@ async def tick_loop():
                 if now-r['updated']>600: remove_room(r,'expired')
                 continue
             if now<r['start']: continue
-            set_map(r['active_map'],r['ticks']+1,(*alive(r),r['b'],r.get('clone')))
+            set_map(r['active_map'],r['ticks']+1,(*r['actors'].values(),r.get('clone')))
             BARRICADES=r['blockades']
             check_anchor(r,r['b'])
             for slot,a in r['actors'].items():
@@ -1224,14 +1266,13 @@ async def tick_loop():
                 base=0 if a['kind']=='runner' else 2; inp=r['inputs'][slot]
                 if a.get('bot'):
                     inp['move'],inp['jump']=bot_control(r,slot)
-                elif now-inp['last']>.4: inp['move']=0; inp['jump']=inp['skill']=inp['ult']=False
+                elif now-inp['last']>.4: inp['move']=0; inp['hold']=inp['jump']=inp['skill']=inp['ult']=False
                 if inp['move']: a['face']=inp['move']
-                if inp['skill']: activate(r,slot,base)
-                if inp['ult']: activate(r,slot,base+1)
+                # Active abilities are disabled in v20.0.
                 inp['skill']=inp['ult']=False
                 was_shield=a.get('shield',0)
                 ox,oy,tele=a['x'],a['y'],a['tele']
-                physics(a,inp['move'],inp['jump']); inp['jump']=False; inp['ack']=inp['seq']
+                physics(a,inp['move'],inp['jump'],inp.get('hold',False)); inp['jump']=False; inp['ack']=inp['seq']
                 if a['tele']==tele: r['stats'][slot]['distance']+=math.hypot(a['x']-ox,a['y']-oy)
                 if was_shield>0 and a['shield']==0 and a['shieldSlow']==BALANCE['shieldPenalty']: event(r,'shieldExpire')
             r['ticks']+=1
@@ -1253,7 +1294,7 @@ async def tick_loop():
                     awards=[(v['slot'],r['accounts'][v['slot']],v['points'] if v['slot'] in r['clients'] and v['slot'] not in r['departed'] else 0) for v in result_rows(r) if not v['bot'] and r['accounts'].get(v['slot'])]
                     r['reward_pending']=bool(awards)
                     if awards:
-                        records={v['slot']:dict(played=int(time.time()),role=v['role'],won=bool(v['slot'] not in r['departed'] and v['slot'] in r['clients'] and (v['escaped'] if v['role']=='runner' else r['winner']=='ONI WINS!')),ranked=bool(r.get('ranked')),map=r['active_map']) for v in result_rows(r)}
+                        records={v['slot']:dict(played=int(time.time()),role=v['role'],won=bool(v['slot'] not in r['departed'] and v['slot'] in r['clients'] and (v['escaped'] if v['role']=='runner' else r['winner']=='ONI WINS!')),ranked=bool(r.get('ranked')),map=r['active_map'],character=r['actors'][v['slot']].get('character','blue'),xp=(80 if (v['escaped'] if v['role']=='runner' else r['winner']=='ONI WINS!') else 40) if v['slot'] in r['clients'] and v['slot'] not in r['departed'] else 0) for v in result_rows(r)}
                         asyncio.create_task(persist_match(r,awards,records,r['match_id']))
             # Send capture events immediately, rather than waiting for the next 30 Hz snapshot.
             if r['ticks']%2==0 or r['winner'] or 'tag' in r['events']: send_state(r)
@@ -1266,7 +1307,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v19.0 listening',flush=True)
+        print('TAG BATTLE v20.0 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
