@@ -119,11 +119,16 @@ def change_class(c,uid,m):
     if not isinstance(k,str) or k not in CLASSES:raise AccountError('character')
     cost=0
     if action=='character_buy':
-        if k not in d['owned']:cost=CLASSES[k];d['owned'][k]=dict(level=1,xp=0)
+        if k not in d['owned']:cost=CLASSES[k];d['owned'][k]=dict(level=1,xp=0,skins=dict(p['equipped']))
         d['selected']=k
     elif action=='character_equip':
         if k not in d['owned']:raise AccountError('character')
         d['selected']=k
+    elif action=='character_skin':
+        if k not in d['owned']:raise AccountError('character')
+        role=m.get('role');skin=m.get('skin')
+        if not isinstance(role,str) or role not in DEFAULT or not isinstance(skin,str) or (skin!=DEFAULT[role] and (skin not in p['owned'] or skin not in PRICES or PRICES[skin][0]!=role)):raise AccountError('skin')
+        d['owned'][k].setdefault('skins',dict(p['equipped']))[role]=skin
     elif action=='character_upgrade':
         if k not in d['owned']:raise AccountError('character')
         v=d['owned'][k];lv=v['level']
@@ -135,7 +140,9 @@ def change_class(c,uid,m):
 def get_profile(c,uid,lock=False):
     row=c.execute('SELECT id,name,coins,owned,equipped FROM tb_accounts WHERE id=%s'+(' FOR UPDATE' if lock else ''),(uid,)).fetchone()
     if not row: raise AccountError('auth_required')
-    p=profile(row); icon=c.execute('SELECT icon FROM tb_profiles WHERE account_id=%s',(uid,)).fetchone(); p['icon']=icon[0] if icon else 'nige'; p['characters']=class_data(c,uid); return p
+    p=profile(row); icon=c.execute('SELECT icon FROM tb_profiles WHERE account_id=%s',(uid,)).fetchone(); p['icon']=icon[0] if icon else 'nige'; p['characters']=class_data(c,uid)
+    for v in p['characters']['owned'].values():v.setdefault('skins',dict(p['equipped']))
+    return p
 
 def auth(c,token):
     if not valid_token(token): raise AccountError('auth_required')
@@ -192,7 +199,7 @@ def request(m):
             c.execute('DELETE FROM tb_sessions WHERE token=%s',(digest(m['token']),)); return {}
         p=get_profile(c,uid,lock=action in ('buy','equip','rename'))
         if action=='profile': return dict(profile=p)
-        if action in ('character_buy','character_equip','character_upgrade'):return change_class(c,uid,m)
+        if action in ('character_buy','character_equip','character_upgrade','character_skin'):return change_class(c,uid,m)
         if action=='public_profile':return dict(public=dict(public_profile(c,uid),titles=earned_titles(c,uid)))
         if action=='save_public':
             get_profile(c,uid,lock=True);return dict(public=dict(save_public(c,uid,m),titles=earned_titles(c,uid)),profile=get_profile(c,uid))
@@ -213,6 +220,7 @@ def request(m):
                 price=PRICES[skin][1]
                 if p['coins']<price: raise AccountError('coins')
                 p['coins']-=price; p['owned'].append(skin)
+            d=p['characters'];d['owned'][d['selected']].setdefault('skins',dict(p['equipped']))[role]=skin;save_classes(c,uid,d)
             p['equipped'][role]=skin
             c.execute('UPDATE tb_accounts SET coins=%s,owned=%s,equipped=%s WHERE id=%s',(p['coins'],json.dumps(p['owned']),json.dumps(p['equipped']),uid))
         else: raise AccountError('bad_request')

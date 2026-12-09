@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.4' # new room rules and live resume semantics
-RELEASE='20.4'
+VERSION='20.5' # new room rules and live resume semantics
+RELEASE='20.5'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -50,7 +50,7 @@ async def db_init_loop():
 def account_rate(ws,m):
     now=time.monotonic(); action=m.get('action'); sensitive=action in ('register','login','recover')
     if not sensitive:
-        if action not in ('claim_all','claim_progression','replay_list','replay_view','save_public','buy','equip','character_buy','character_equip','character_upgrade'):return True
+        if action not in ('claim_all','claim_progression','replay_list','replay_view','save_public','buy','equip','character_buy','character_equip','character_upgrade','character_skin'):return True
         token=m.get('token')
         if not accounts.valid_token(token):return False
         key=('action',accounts.digest(token));q=AUTH_LIMITS.setdefault(key,deque())
@@ -475,61 +475,126 @@ def clone_control(r):
     if dx: return dx,False
     nav['phase']='travel'; nav['t']=1; return e[2],bool(e[3])
 
+def cpu_motion205(a,target,ai,task,b,others,tick):
+    """Short horizon search using actual character physics, not old jump timing tables."""
+    k=a.get('character','blue');fr=support(a);goal=target_support(target);key=(task,target.get('slot',goal))
+    plan=ai.get('motion'); changed=ai.get('task')!=key
+    ai['task']=key
+    if plan and not changed and tick<plan['until']:
+        return plan['move'],False,plan['hold']
+    history=ai.setdefault('visits',[]);history.append((a['x'],a['y']));del history[:-9]
+    # If blocked for over a second, commit to a detour rather than oscillating.
+    stuck=len(history)>=7 and max(distance((a['x'],a['y']),q) for q in history[-7:])<32 and distance(center(a),center(target))>75
+    detour=ai.get('detour')
+    if detour and (tick>=detour[1] or abs(a['x']-detour[0])<12):ai.pop('detour',None);detour=None
+    if stuck and not detour:
+        options=[clamp(a['x']-135,35,1065),clamp(a['x']+135,35,1065)]
+        def detour_score(x):
+            return abs(x-a['x'])-sum(max(0,70-abs(x-h[0])) for h in history)+(min(200,abs(x-b['x'])) if a['kind']=='runner' else 0)
+        x=max(options,key=detour_score);detour=ai['detour']=(x,tick+42);history.clear()
+    if detour:target=dict(x=detour[0],y=a['y'],size=30,ground=a['ground']);goal=target_support(target)
+    # Solid ceilings cannot be traversed from below. Approach an exposed edge first.
+    if not detour and target['y']<a['y']-55:
+        overhead=[(l,t,w,h) for i,(l,t,w,h) in enumerate(PLATFORMS) if i in ACTIVE_IDS and i not in RULES.get(ACTIVE_MAP,{}).get('oneWay',[]) and target['y']-1<=t<a['y']-a['size']+8 and l-16<a['x']<l+w+16]
+        if overhead:
+            l,t,w,h=max(overhead,key=lambda p:p[1]);edges=[x for x in (l-19,l+w+19) if 35<=x<=1065]
+            if edges:
+                x=min(edges,key=lambda x:abs(x-a['x'])+(max(0,145-abs(x-b['x'])) if a['kind']=='runner' else 0));target=dict(x=x,y=a['y'],size=30,ground=a['ground']);goal=target_support(target)
+    delta=target['x']-a['x'];desired=sign(delta) or (1 if a['x']<550 else -1)
+    # Keep a safe grounded bot still when it reaches the rescue/collection contact point.
+    if task=='rescue' and overlap(box(a),box(target)):return 0,False,False
+    if fr==goal and abs(delta)<5 and abs(a['y']-target['y'])<35 and task in ('rescue','crystal'):return 0,False,False
+    directions=(desired,-desired,0)
+    actions=[]
+    for d in directions:
+        actions.append((d,False,False))
+        if k in ('cyan','green') and a.get('energy',1)>.08:actions.append((d,k=='green' and a['ground'],True))
+        if k!='cyan' and (a['ground'] or k=='orange' and a.get('extraJump')):actions.append((d,True,False))
+    def score(c):
+        cs=support(c);ct=target_support(c)
+        direct=abs(c['x']-target['x'])+1.35*abs(c['y']-target['y'])
+        hops=HOPS[goal][ct] if 0<=ct<len(PLATFORMS) and 0<=goal<len(PLATFORMS) else 999
+        v=direct+min(8,hops)*32
+        if task=='escape':
+            gap=distance(center(c),center(b));v-=min(320,gap)*.55
+            v+=max(0,115-gap)*5+max(0,85-min(c['x']-35,1065-c['x']))*.9
+            v+=sum(max(0,90-distance(center(c),center(q)))*.5 for q in others)
+        elif task in ('rescue','crystal'):
+            v+=max(0,155-distance(center(c),center(b)))*4
+        # Repeated visits reveal blocked routes. Penalize stale endpoints, not passing through.
+        if direct>45:
+            v+=sum(max(0,26-distance((c['x'],c['y']),h))*1.1 for h in ai['visits'][:-1])
+        if k in ('cyan','green','yellow'):v+=(1-c.get('energy',1))*28
+        return v
+    best=None
+    for d,j,h in actions:
+        c=dict(a);val=math.inf;risk=0
+        for n in range(36):
+            # On a same-height target, stop rather than overshoot it.
+            md=d
+            if task!='escape' and d==sign(delta) and abs(c['y']-target['y'])<32 and d*(target['x']-c['x'])<3:md=0
+            physics(c,md,j and n==0,h)
+            if a['kind']=='runner':risk=max(risk,max(0,80-distance(center(c),center(b)))*3)
+            if n in (11,23,35):
+                v=score(c)+risk+(35-n)*.5
+                if task=='rescue' and not detour and overlap(box(c),box(target)):v-=100
+                if task=='hunt' and not detour and overlap(box(c),box(target)):v-=180
+                val=min(val,v)
+        if best is None or val<best[0]:best=(val,d,j,h)
+    _,d,j,h=best
+    # A route that advances nothing should be replanned rather than repeat a stale jump.
+    ai['motion']=dict(move=d,hold=h,until=tick+12)
+    return d,j,h
+
 def bot_control(r,slot):
     a=r['actors'][slot];ai=r['botAI'][slot];level=r['difficulty'];tick=r['ticks'];b=r['b'];k=a.get('character','blue')
-    if a['stun'] or a['knockTime']:ai.pop('nav',None);return 0,False,False
-    fr=support(a); threat=distance(center(a),center(b));target=None;task='escape'
+    if a['stun'] or a['knockTime']:ai.pop('motion',None);return 0,False,False
+    fr=support(a);threat=distance(center(a),center(b));target=None;task='escape'
+    others=[q for q in alive(r) if q is not a]
     if a['kind']=='oni':
-        visible=alive(r)
-        if visible:target=min(visible,key=lambda q:distance(center(a),center(q))+abs(q['y']-a['y'])*.35)
+        if others:target=min(others,key=lambda q:distance(center(a),center(q))+abs(q['y']-a['y'])*.45)
         task='hunt'
     else:
         captives=[q for q in r['actors'].values() if q.get('caught') and not q.get('eliminated') and q.get('rescues',0)<1 and q['slot'] not in r.get('departed',set())]
-        if captives and threat>200:
-            q=min(captives,key=lambda q:distance(center(q),center(a)))
-            if distance(center(q),center(b))>max(160,distance(center(q),center(a))*.9+65):
-                target=q;task='rescue'
-                if overlap(box(a),box(q)):return 0,False,False
-        if target is None and r.get('crystalBank',0)<10 and threat>240 and r.get('crystals'):
-            candidates=[c for c in r['crystals'] if distance((c['x'],c['y']),center(b))>max(165,distance((c['x'],c['y']),center(a))*1.15+85)]
+        if captives and threat>160:
+            eligible=[q for q in captives if distance(center(q),center(b))>max(125,distance(center(q),center(a))*.70+60)]
+            if eligible:
+                q=min(eligible,key=lambda q:distance(center(q),center(a)));target=q;task='rescue'
+                if overlap(box(a),box(q)):ai.pop('motion',None);ai['task']=('rescue',q['slot']);return 0,False,False
+        if target is None and r.get('crystalBank',0)<10 and threat>185 and r.get('crystals'):
+            candidates=[c for c in r['crystals'] if c['support'] in ACTIVE_IDS and distance((c['x'],c['y']),center(b))>max(135,distance((c['x'],c['y']),center(a))*.85+65)]
             if candidates:
-                c=min(candidates,key=lambda c:distance((c['x'],c['y']),center(a))+abs(c['y']-a['y'])*.4)
+                c=min(candidates,key=lambda c:distance((c['x'],c['y']),center(a))+abs(c['y']-a['y'])*.4+sum(max(0,65-distance((c['x'],c['y']),center(q))) for q in others))
                 target=dict(x=c['x'],y=PLATFORMS[c['support']][1],size=30,ground=True,ghost=0);task='crystal'
-        if target is None:
-            goal=ai.get('escape')
-            if fr>=0 and (goal is None or goal[0] not in ACTIVE_IDS or tick>=ai.get('until',0) or (fr==goal[0] and abs(a['x']-goal[1])<22)):
-                candidates=[]
-                for i in ACTIVE_IDS:
-                    if HOPS[i][fr]>=999:continue
-                    l,y,w,h=PLATFORMS[i]
-                    for x in (l+min(35,w/2),l+w/2,l+w-min(35,w/2)):
-                        x=clamp(x,35,1065);gap=abs(x-b['x'])+1.2*abs(y-b['y']);cost=HOPS[i][fr]*[145,105,75,55][level]+abs(x-a['x'])*.18
-                        # Penalize a route crossing the Oni on the same platform and reward vertical separation.
-                        cross=fr==support(b) and min(a['x'],x)<b['x']<max(a['x'],x)
-                        if i==fr and cross:cost+=380
-                        if i!=fr and threat<260 and y<a['y']:cost-=100
-                        candidates.append((gap-cost-max(0,90-min(x,1100-x))*.8,i,x))
-                if candidates:
-                    _,i,x=max(candidates);goal=(i,x);ai['escape']=goal;ai['until']=tick+45
-            if goal and goal[0] in ACTIVE_IDS:target=dict(x=goal[1],y=PLATFORMS[goal[0]][1],size=30,ground=True,ghost=0)
-    if target is None:return sign(a['x']-b['x']) if a['kind']=='runner' else 0,False,False
-    key=(task,target.get('slot',target_support(target)))
-    ai['avoid']=b if task=='escape' and threat<340 else None
-    if ai.get('task')!=key:ai['nav']=None;ai['task']=key
-    # Clear failed routes when a bot has been stuck for half a second.
-    if tick%30==0:
-        prev=ai.get('position');ai['position']=(a['x'],a['y']);ai['stuck']=bool(prev and distance(prev,ai['position'])<8 and distance(center(a),center(target))>35)
-        if ai['stuck']:ai['nav']=None
-    move,jump=clone_control(dict(clone=a,a=target,cloneAI=ai))
-    up=target['y']<a['y']-22;dx=target['x']-a['x'];hold=False
-    if task in ('rescue','hunt') and abs(dx)<30 and up:jump=bool(a['ground'])
-    if ai.get('stuck') and a['ground'] and tick%30==0:jump=True;move=sign(dx) or (1 if a['x']<550 else -1)
-    if k=='cyan':hold=bool(a.get('energy',1)>.06 and (up or jump or (not a['ground'] and a['vy']>80 and abs(dx)>55)));jump=hold
-    elif k=='green':hold=bool(a.get('energy',1)>.06 and up and class_wall(a));jump=jump or hold
-    elif k=='orange' and not a['ground'] and a.get('extraJump') and a['vy']>-70 and (up or abs(dx)>105):jump=True
-    elif k=='yellow' and a['ground'] and a.get('energy',1)<.55 and ((a['kind']=='runner' and threat>280) or (a['kind']=='oni' and distance(center(a),center(target))>350)):
-        if not jump:return 0,False,False
-    return move,jump,hold
+    # Hysteresis: finish charging instead of restarting movement as soon as a threshold is crossed.
+    safe_gap=distance(center(a),center(target)) if task=='hunt' and target else threat
+    safe=(safe_gap>310 if a['kind']=='oni' else safe_gap>245) and task not in ('rescue',)
+    if k in ('cyan','green','yellow') and safe and a['ground'] and (a.get('energy',1)<(.48 if k!='yellow' else .62) or ai.get('charging')) and a.get('energy',1)<.96:
+        ai['charging']=True;ai.pop('motion',None);ai['task']=('charge',fr);return 0,False,False
+    ai['charging']=False
+    if target is None and a['kind']=='runner':
+        goal=ai.get('escape');prev=ai.get('escapePos')
+        stuck=prev is not None and tick>=ai.get('escapeCheck',0) and distance(prev,(a['x'],a['y']))<22
+        if tick>=ai.get('escapeCheck',0):ai['escapePos']=(a['x'],a['y']);ai['escapeCheck']=tick+45
+        if goal is None or goal[0] not in ACTIVE_IDS or tick>=ai.get('until',0) or stuck or (fr==goal[0] and abs(a['x']-goal[1])<25):
+            origin=fr if fr>=0 else target_support(a);candidates=[]
+            for i in ACTIVE_IDS:
+                if HOPS[i][origin]>=999:continue
+                l,y,w,h=PLATFORMS[i]
+                for x in (l+min(40,w/2),l+w/2,l+w-min(40,w/2)):
+                    x=clamp(x,35,1065);gap=abs(x-b['x'])+1.15*abs(y-b['y'])
+                    cost=HOPS[i][origin]*[125,95,75,55][level]+abs(x-a['x'])*.16
+                    if i==origin and fr==support(b) and min(a['x'],x)<b['x']<max(a['x'],x):cost+=280
+                    if i!=origin and threat<260 and y<a['y']:cost-=35
+                    crowd=sum(max(0,155-distance((x,y-15),center(q)))*1.7 for q in others)
+                    repeat=110 if stuck and goal and i==goal[0] and abs(x-goal[1])<80 else 0
+                    edge=max(0,115-min(x-35,1065-x))*1.6
+                    candidates.append((min(gap,510)-cost-crowd-repeat-edge,i,x))
+            if candidates:
+                _,i,x=max(candidates);goal=(i,x);ai['escape']=goal;ai['until']=tick+60;ai.pop('motion',None)
+        if goal and goal[0] in ACTIVE_IDS:target=dict(x=goal[1],y=PLATFORMS[goal[0]][1],size=30,ground=True,ghost=0)
+    if target is None:return 0,False,False
+    return cpu_motion205(a,target,ai,task,b,others,tick)
 
 # ---------------------------------------------------------------------------
 # Abilities and effect processing
@@ -720,7 +785,7 @@ def finish_recall(r,go):
         cancel_anchor(r,b); b['wrapPass']=None; b['x']=v['x']; b['y']=v['y']; b['vy']=b['knock']=b['knockTime']=b['slide']=0; safe(b); b['tele']+=1; r.get('botAI',{}).get(r['oni_slot'],{}).pop('nav',None); event(r,'return')
     r['cooldowns'][r['oni_slot']][2]=ability_cd('Recall',2)
 
-# v20.4: team crystal bank, single-life revival and cumulative rescue.
+# v20.5: team crystal bank, single-life revival and cumulative rescue.
 def spawn_crystals204(r):
     crystals=r.setdefault('crystals',[])
     rule=RULES.get(ACTIVE_MAP,{})
@@ -921,7 +986,7 @@ def match_publish(r,notice=''):
         phase=r['phase']
         payload=dict(type='match_status',code=r['code'],phase=phase,ranked=r.get('ranked',False),you=slot,players=sorted(r['clients']),reserved=sorted(r['reserved']),playerNames=r['player_names'],seconds=max(0,r.get('deadline',now)-now),notice=notice)
         if phase=='select':
-            payload.update(playerClasses={i:room_class(r,i) for i in slots(r)},roles=r['roles'],map=r['active_map'],slots=slots(r),loadout=r['loadouts'][slot],playerSkins=r['player_skins'])
+            payload.update(playerClasses={i:room_class(r,i) for i in slots(r)},roles=r['roles'],map=r['active_map'],slots=slots(r),loadout=r['loadouts'][slot],playerSkins=room_skins205(r))
         broadcast([ws],pack(payload))
 
 def match_queue(r,notice=''):
@@ -963,9 +1028,14 @@ def room_class(r,i):
     k=info.get('selected','blue')
     if k not in accounts.CLASSES or k not in owned: k='blue'
     return dict(character=k,level=max(1,min(10,owned.get(k,{}).get('level',1))))
+def room_skin205(r,i):
+    info=r.get('player_classes',{}).get(i,{})
+    k=room_class(r,i)['character']
+    return clean_skins(info.get('owned',{}).get(k,{}).get('skins',r.get('player_skins',{}).get(i))) if i in r['clients'] or i in r.get('reserved',{}) else clean_skins(None)
+def room_skins205(r):return {i:room_skin205(r,i) for i in slots(r)}
 def publish(r,notice=''):
     for slot,ws in r['clients'].items():
-        broadcast([ws],pack(dict(type='lobby',playerClasses={i:room_class(r,i) for i in slots(r)},skillMode=r.get('skill_mode','all'),cdScale=r.get('cd_scale',1),watchable=r.get('watchable',False),code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),playerNames=r.get('player_names',{}),playerSkins=r.get('player_skins',{}),reserved=list(r.get('reserved',{})),slots=slots(r),difficulty=r['difficulty'],roles=r['roles'],random=r['random'],limit=r['limit'],map=r.get('map','classic'),capacity=r['capacity'],ready=slot in r['ready'],readyPlayers=list(r['ready']),allReady=not r.get('reserved') and all(i in r['ready'] for i in r['clients'] if i!=r['leader']),revision=r['revision'],notice=notice,loadout=r['loadouts'][slot])))
+        broadcast([ws],pack(dict(type='lobby',playerClasses={i:room_class(r,i) for i in slots(r)},skillMode=r.get('skill_mode','all'),cdScale=r.get('cd_scale',1),watchable=r.get('watchable',False),code=r['code'],you=slot,leader=r['leader'],players=list(r['clients']),playerNames=r.get('player_names',{}),playerSkins=room_skins205(r),reserved=list(r.get('reserved',{})),slots=slots(r),difficulty=r['difficulty'],roles=r['roles'],random=r['random'],limit=r['limit'],map=r.get('map','classic'),capacity=r['capacity'],ready=slot in r['ready'],readyPlayers=list(r['ready']),allReady=not r.get('reserved') and all(i in r['ready'] for i in r['clients'] if i!=r['leader']),revision=r['revision'],notice=notice,loadout=r['loadouts'][slot])))
 def begin(r,rematch=False):
     if r.get('mode')=='match':
         r['match_id']=secrets.token_hex(16);r['paid_rewards']={};r['reward_pending']=False;r['reward_failed']=False
@@ -989,7 +1059,7 @@ def begin(r,rematch=False):
     for i,a in actors.items():
         a['bot']=i not in r['clients']
         a.update(**room_class(r,i),energy=1.,extraJump=1,rescues=0,rescueProgress=0.,eliminated=False)
-        a['skin']=clean_skins(r.get('player_skins',{}).get(i) if not a['bot'] else None)[a['kind']]
+        a['skin']=room_skin205(r,i)[a['kind']]
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
     r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],mineCDMax=5,fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None,anchorTarget=None)
     r.update(crystals=[],crystalBank=0,eliminatedOrder=[]);spawn_crystals204(r)
@@ -1388,7 +1458,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.4 listening',flush=True)
+        print('TAG BATTLE v20.5 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
