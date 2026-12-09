@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.9' # new room rules and live resume semantics
-RELEASE='20.9'
+VERSION='20.10' # new room rules and live resume semantics
+RELEASE='20.10'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -1571,7 +1571,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.9 listening',flush=True)
+        print('TAG BATTLE v20.10 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
