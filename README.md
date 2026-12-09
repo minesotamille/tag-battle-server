@@ -1,3 +1,3 @@
-# TAG BATTLE v20.6 server
+# TAG BATTLE v20.9 server
 
-Deploy all server files together to Render. Build: pip install -r requirements.txt; start: python server.py. Keep DATABASE_URL unchanged. Protocol 19, exact client/server version 20.6. Verify https://tag-battle-server.onrender.com/ before deploying PWA. No manual DB migration is needed for this release. Lobby capacity 1–4; capacity 1 adds an opposing CPU. Open seats can be joined until capacity is reached. Existing account data remains intact by design.
+Deploy all server files together to the existing Render service, including cpu_routes209.json. Build: pip install -r requirements.txt; start: python server.py. Keep DATABASE_URL unchanged. Protocol 19, exact client/server version 20.9. Verify https://tag-battle-server.onrender.com/ before deploying PWA. No manual DB migration or data reset. Existing accounts, coins, skins, character growth, match history, replay and social data are retained. Crystal spawn cap is three; revival still costs ten. CPU uses precomputed physics-based routes and live validation with fallback for unsupported dynamic geometry.

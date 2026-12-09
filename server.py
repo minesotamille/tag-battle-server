@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.8' # new room rules and live resume semantics
-RELEASE='20.8'
+VERSION='20.9' # new room rules and live resume semantics
+RELEASE='20.9'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -475,6 +475,79 @@ def clone_control(r):
     if dx: return dx,False
     nav['phase']='travel'; nav['t']=1; return e[2],bool(e[3])
 
+# v20.9: physics-validated launch/landing routes, generated offline; no per-frame graph search.
+from pathlib import Path as _RoutePath209
+CPU_ROUTES209=json.loads((_RoutePath209(__file__).with_name('cpu_routes209.json')).read_text())
+CPU_HOPS209={m:{k:make_hops(g) for k,g in cs.items()} for m,cs in CPU_ROUTES209.items()}
+
+def route_hops209(a,goal,fr):
+    hs=CPU_HOPS209[ACTIVE_MAP][a.get('character','blue')]
+    return hs[goal][fr] if goal>=0 and fr>=0 else 999
+
+def route_input209(e,n):
+    return e[2] if not e[4] or n<=e[4] else 0, bool(e[3] and n in (1,e[5])), bool(e[6] and n<=85)
+
+def route_control209(a,target,ai,task,b,tick):
+    """Approach a launch, verify with current energy, then finish the whole traversal."""
+    fr=support(a);goal=target_support(target);k=a.get('character','blue')
+    graph=CPU_ROUTES209[ACTIVE_MAP][k];hops=CPU_HOPS209[ACTIVE_MAP][k][goal]
+    p=ai.get('route209');bad=ai.setdefault('badRoutes209',{})
+    for key in list(bad):
+        if bad[key]<=tick:del bad[key]
+    def key(e,origin):return (origin,e[0],e[1],e[2],e[3],e[4],e[5],e[6])
+    def fail(p):
+        bad[key(p['e'],p['from'])]=tick+480;ai.pop('route209',None)
+        if len(bad)>48:bad.pop(next(iter(bad)))
+    if p and p['phase']=='flight':
+        e=p['e'];n=p['n']
+        if not a['ground']:p['left']=True
+        if a['ground'] and (p['left'] or fr!=p['from']):
+            if fr!=e[0]:fail(p)
+            else:ai.pop('route209',None)
+            p=None
+        elif n>e[7]+24 or e[0] not in ACTIVE_IDS:
+            fail(p);p=None
+        else:
+            p['n']+=1;return route_input209(e,p['n'])
+    if fr<0:return None
+    if fr==goal:
+        ai.pop('route209',None)
+        if abs(a['y']-target['y'])>45 or (task=='escape' and distance(center(a),center(b))<140):return None
+        # Stay on the support and stop on reaching the target, including ice braking.
+        dx=target['x']-a['x'];v=a.get('slide',0)
+        if fr in RULES.get(ACTIVE_MAP,{}).get('ice',[]) and k!='purple':return (0 if abs(dx)<7 and abs(v)<35 else sign(dx-v*.15)),False,False
+        return sign(dx) if abs(dx)>4 else 0,False,False
+    if p and (p['from']!=fr or p['goal']!=goal or p['task']!=task or tick>p['deadline'] or p['e'][0] not in ACTIVE_IDS):
+        if tick>p['deadline']:fail(p)
+        else:ai.pop('route209',None)
+        p=None
+    if not p:
+        # First action chosen from a multi-platform route; temporarily banned launches are excluded.
+        if tick%3!=a.get('slot',0)%3:return None
+        options=[e for e in graph[fr] if e[0] in ACTIVE_IDS and hops[e[0]]<999 and key(e,fr) not in bad]
+        if not options:return None
+        progress=[e for e in options if hops[e[0]]<hops[fr]]
+        if progress:options=progress
+        def cost(e):
+            risk=max(0,135-distance((e[8],PLATFORMS[e[0]][1]-15),center(b)))*2 if task!='hunt' else 0
+            return abs(e[1]-a['x'])+e[7]*4+hops[e[0]]*240+e[9]*100+max(0,e[9]+.05-a.get('energy',1))*500+risk+(abs(e[8]-target['x'])*.6 if e[0]==goal else 0)
+        e=min(options,key=cost);p=ai['route209']=dict(e=e,phase='approach',**{'from':fr},goal=goal,task=task,deadline=tick+max(120,int(abs(e[1]-a['x'])/2)+90))
+        ai.pop('motion',None)
+    e=p['e'];dx=e[1]-a['x'];slide=a.get('slide',0)
+    if k in ('cyan','green') and a.get('energy',1)<min(1,e[9]+.07) and distance(center(a),center(target if task=='hunt' else b))>200:return 0,False,False
+    ice=fr in RULES.get(ACTIVE_MAP,{}).get('ice',[]) and k!='purple'
+    if abs(dx)>(9 if ice else 3):return sign(dx-slide*.12 if ice else dx),False,False
+    # Current position, class level, energy and velocity may differ from the offline route.
+    # A single bounded check prevents committing an invalid launch.
+    c=dict(a);left=False;land=-1
+    for n in range(1,min(165,e[7]+24)+1):
+        physics(c,*route_input209(e,n))
+        if not c['ground']:left=True
+        if c['ground'] and (left or support(c)!=fr):land=support(c);break
+    if land!=e[0]:
+        fail(p);return None
+    p.update(phase='flight',n=1,left=False);return route_input209(e,1)
+
 def cpu_motion205(a,target,ai,task,b,others,tick):
     """Short horizon search using actual character physics, not old jump timing tables."""
     k=a.get('character','blue');fr=support(a);goal=target_support(target);key=(task,target.get('slot',goal))
@@ -482,16 +555,25 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
     ai['task']=key
     # Same-floor rescue/collection needs no speculative search; respond immediately.
     if task in ('rescue','crystal') and fr>=0 and fr==goal and abs(target['y']-a['y'])<35:
+        ai.pop('route209',None);ai.pop('motion',None)
         if overlap(box(a),box(target)) and task=='rescue':return 0,False,False
         return sign(target['x']-a['x']) if abs(target['x']-a['x'])>5 else 0,False,False
-    if plan and tick<plan['until']:
+    # Preserve the fallback failure record if switching to a direct/route action.
+    if plan and tick>=plan['until'] and not changed and 'origin208' in plan and not plan.get('recorded209'):
+        ox,oy,tx,ty=plan['origin208'];before=abs(ox-tx)+1.35*abs(oy-ty);after=abs(a['x']-tx)+1.35*abs(a['y']-ty)
+        if before>45 and (distance((ox,oy),(a['x'],a['y']))<22 or after>before-8):
+            fs=ai.setdefault('failed208',[]);fs.append((ox,oy,plan['move'],plan.get('jump208',False),plan['hold'],tick+240));del fs[:-16]
+        plan['recorded209']=True
+    route=route_control209(a,target,ai,task,b,tick)
+    if route is not None:return route
+    if plan and not changed and tick<plan['until']:
         return plan['move'],False,plan['hold']
     # Spread expensive decisions among bots; immediate charge/rescue stops remain outside this planner.
     if tick%3 != a.get('slot',0)%3:
         return (plan['move'],False,plan['hold']) if plan else (0,False,False)
     failures=ai.setdefault('failed208',[])
     failures[:]=[f for f in failures if tick<f[5]][-16:]
-    if plan and 'origin208' in plan and not changed:
+    if plan and 'origin208' in plan and not changed and not plan.get('recorded209'):
         ox,oy,tx,ty=plan['origin208']
         before=abs(ox-tx)+1.35*abs(oy-ty);after=abs(a['x']-tx)+1.35*abs(a['y']-ty)
         if before>45 and (distance((ox,oy),(a['x'],a['y']))<22 or after>before-8):
@@ -570,11 +652,11 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
 def bot_control(r,slot):
     a=r['actors'][slot];ai=r['botAI'][slot];level=r.get('bot_difficulties',{}).get(slot,r['difficulty']);tick=r['ticks'];b=r['b'];k=a.get('character','blue')
     ai['difficulty']=level
-    if a['stun'] or a['knockTime']:ai.pop('motion',None);return 0,False,False
+    if a['stun'] or a['knockTime']:ai.pop('motion',None);ai.pop('route209',None);return 0,False,False
     fr=support(a);threat=distance(center(a),center(b));target=None;task='escape'
     others=[q for q in alive(r) if q is not a]
     if a['kind']=='oni':
-        if others:target=min(others,key=lambda q:distance(center(a),center(q))+abs(q['y']-a['y'])*.45)
+        if others:target=min(others,key=lambda q:distance(center(a),center(q))+min(8,route_hops209(a,target_support(q),target_support(a)))*105)
         task='hunt'
     else:
         captives=[q for q in r['actors'].values() if q.get('caught') and not q.get('eliminated') and q.get('rescues',0)<1 and q['slot'] not in r.get('departed',set())]
@@ -589,31 +671,31 @@ def bot_control(r,slot):
                 if tick>=blocked[key]:del blocked[key]
             candidates=[c for c in r['crystals'] if (c['support'],round(c['x'])) not in blocked and c['support'] in ACTIVE_IDS and distance((c['x'],c['y']),center(b))>max(135,distance((c['x'],c['y']),center(a))*.85+65)]
             if candidates:
-                c=min(candidates,key=lambda c:distance((c['x'],c['y']),center(a))+abs(c['y']-a['y'])*.4+sum(max(0,65-distance((c['x'],c['y']),center(q))) for q in others))
+                c=min(candidates,key=lambda c:distance((c['x'],c['y']),center(a))+min(8,route_hops209(a,c['support'],target_support(a)))*120+sum(max(0,65-distance((c['x'],c['y']),center(q))) for q in others)-(160 if ai.get('crystalAttempt208',((None,None),))[0]==(c['support'],round(c['x'])) else 0))
                 key=(c['support'],round(c['x']));dist_now=distance((c['x'],c['y']),center(a));attempt=ai.get('crystalAttempt208')
                 if not attempt or attempt[0]!=key or dist_now<attempt[2]-45:
                     ai['crystalAttempt208']=(key,tick,dist_now)
-                elif tick-attempt[1]>=150:
+                elif tick-attempt[1]>=360:
                     blocked[key]=tick+300;ai.pop('crystalAttempt208',None);ai.pop('motion',None);c=None
                 if c is not None:target=dict(x=c['x'],y=PLATFORMS[c['support']][1],size=30,ground=True,ghost=0);task='crystal' 
     # Hysteresis: finish charging instead of restarting movement as soon as a threshold is crossed.
     safe_gap=distance(center(a),center(target)) if task=='hunt' and target else threat
     safe=(safe_gap>310 if a['kind']=='oni' else safe_gap>245) and task not in ('rescue',)
     if k in ('cyan','green','yellow') and safe and a['ground'] and (a.get('energy',1)<(.48 if k!='yellow' else .62) or ai.get('charging')) and a.get('energy',1)<.96:
-        ai['charging']=True;ai.pop('motion',None);ai['task']=('charge',fr);return 0,False,False
+        ai['charging']=True;ai.pop('motion',None);ai.pop('route209',None);ai['task']=('charge',fr);return 0,False,False
     ai['charging']=False
     if target is None and a['kind']=='runner':
         goal=ai.get('escape');prev=ai.get('escapePos')
         stuck=prev is not None and tick>=ai.get('escapeCheck',0) and distance(prev,(a['x'],a['y']))<22
         if tick>=ai.get('escapeCheck',0):ai['escapePos']=(a['x'],a['y']);ai['escapeCheck']=tick+45
-        if goal is None or goal[0] not in ACTIVE_IDS or tick>=ai.get('until',0) or stuck or (fr==goal[0] and abs(a['x']-goal[1])<25):
+        if goal is None or goal[0] not in ACTIVE_IDS or (tick>=ai.get('until',0) and not ai.get('route209')) or (stuck and not ai.get('route209')) or (fr==goal[0] and abs(a['x']-goal[1])<25):
             origin=fr if fr>=0 else target_support(a);candidates=[]
             for i in ACTIVE_IDS:
-                if HOPS[i][origin]>=999:continue
+                if route_hops209(a,i,origin)>=999 and HOPS[i][origin]>=999:continue
                 l,y,w,h=PLATFORMS[i]
                 for x in (l+min(40,w/2),l+w/2,l+w-min(40,w/2)):
                     x=clamp(x,35,1065);gap=abs(x-b['x'])+1.15*abs(y-b['y'])
-                    cost=HOPS[i][origin]*[125,95,75,55][level]+abs(x-a['x'])*.16
+                    cost=min(HOPS[i][origin],route_hops209(a,i,origin))*[125,95,75,55][level]+abs(x-a['x'])*.16
                     if i==origin and fr==support(b) and min(a['x'],x)<b['x']<max(a['x'],x):cost+=280
                     if i!=origin and threat<260 and y<a['y']:cost-=35
                     crowd=sum(max(0,155-distance((x,y-15),center(q)))*1.7 for q in others)
@@ -621,7 +703,7 @@ def bot_control(r,slot):
                     edge=max(0,115-min(x-35,1065-x))*1.6
                     candidates.append((min(gap,510)-cost-crowd-repeat-edge,i,x))
             if candidates:
-                _,i,x=max(candidates);goal=(i,x);ai['escape']=goal;ai['until']=tick+60
+                _,i,x=max(candidates);goal=(i,x);ai['escape']=goal;ai['until']=tick+150
         if goal and goal[0] in ACTIVE_IDS:target=dict(x=goal[1],y=PLATFORMS[goal[0]][1],size=30,ground=True,ghost=0)
     if target is None:return 0,False,False
     return cpu_motion205(a,target,ai,task,b,others,tick)
@@ -821,7 +903,7 @@ def spawn_crystals204(r):
     rule=RULES.get(ACTIVE_MAP,{})
     ids=[i for i in ACTIVE_IDS if i not in rule.get('moving',{}) and i not in rule.get('blink',{}) and PLATFORMS[i][2]>=45]
     for _ in range(80):
-        if len(crystals)>=5 or not ids:break
+        if len(crystals)>=3 or not ids:break
         i=random.choice(ids);l,t,w,h=PLATFORMS[i]
         x=random.uniform(max(35,l+18),min(1065,l+w-18));y=t-19
         if any(distance((x,y),center(a))<65 for a in r['actors'].values() if not a.get('caught')):continue
@@ -1489,7 +1571,7 @@ def health(connection,request):
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.8 listening',flush=True)
+        print('TAG BATTLE v20.9 listening',flush=True)
         asyncio.create_task(db_init_loop())
         await tick_loop()
 
