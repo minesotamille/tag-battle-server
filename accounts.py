@@ -3,6 +3,20 @@ import os, time, json, hashlib, secrets, re, hmac, unicodedata, zlib, base64
 
 PRICES={f'skin_{r}_{k}':(r,p) for r,ks in [('runner',('border','racing','twilight','galaxy')),('oni',('border','racing','sunset','nova'))] for k,p in zip(ks,(800,1200,2000,5000))}
 PRICES.update({f'skin_{r}_{k}':(r,p) for r in ('runner','oni') for k,p in [('whiteeye',500),('shineeye',1000),('jewel',2000)]})
+PRICES.update({'skin_oni_twilight':('oni',2000),'skin_runner_sunset':('runner',2000),'skin_oni_galaxy':('oni',5000),'skin_runner_nova':('runner',5000)})
+COMMON_SKINS=set('border racing whiteeye shineeye jewel neon metallic glitch'.split())
+SPECIAL_SKINS={'blue_ocean':('blue',2000),'blue_deepsea':('blue',3500),'cyan_cloud':('cyan',2000),'cyan_frost':('cyan',3500),'green_forest':('green',2000),'green_jungle':('green',3500),'yellow_honey':('yellow',2000),'yellow_thunder':('yellow',3500),'orange_sunset214':('orange',2000),'orange_flame':('orange',3500),'purple_mystic':('purple',2000),'purple_cosmo':('purple',3500),'pink_candy':('pink',2000),'pink_heart':('pink',3500)}
+PRICES.update({f'skin_{r}_{k}':(r,0) for r in ('runner','oni') for k in ('neon','metallic','glitch')})
+PRICES.update({f'skin_{r}_{k}':(r,p) for r in ('runner','oni') for k,(_,p) in SPECIAL_SKINS.items()})
+def skin_suffix(s):return s.split('_',2)[-1] if isinstance(s,str) and s in PRICES else ''
+def skin_pair(s,r):
+    k=skin_suffix(s)
+    v=f'skin_{r}_{k}'
+    return v if v in PRICES else DEFAULT[r]
+def skin_owned(p,s):return s in DEFAULT.values() or skin_suffix(s) in COMMON_SKINS or any(skin_pair(s,r) in p['owned'] for r in DEFAULT)
+def skin_allowed(p,s,k):
+    return isinstance(s,str) and (s in DEFAULT.values() or s in PRICES) and skin_owned(p,s) and (skin_suffix(s) not in SPECIAL_SKINS or SPECIAL_SKINS[skin_suffix(s)][0]==k)
+def paired_skins(s):return {r:skin_pair(s,r) for r in DEFAULT}
 DEFAULT={'runner':'nige','oni':'oni'}
 SCHEMA=(
 '''CREATE TABLE IF NOT EXISTS tb_accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL, password TEXT NOT NULL, recovery TEXT NOT NULL, coins BIGINT NOT NULL CHECK(coins>=0), owned TEXT NOT NULL, equipped TEXT NOT NULL)''',
@@ -132,7 +146,7 @@ def change_class(c,uid,m):
     if not isinstance(k,str) or k not in CLASSES:raise AccountError('character')
     cost=0
     if action=='character_buy':
-        if k not in d['owned']:cost=CLASSES[k];d['owned'][k]=dict(level=1,xp=0,skins=dict(p['equipped']))
+        if k not in d['owned']:cost=CLASSES[k];d['owned'][k]=dict(level=1,xp=0,skins=dict(DEFAULT))
         d['selected']=k
     elif action=='character_equip':
         if k not in d['owned']:raise AccountError('character')
@@ -140,8 +154,8 @@ def change_class(c,uid,m):
     elif action=='character_skin':
         if k not in d['owned']:raise AccountError('character')
         role=m.get('role');skin=m.get('skin')
-        if not isinstance(role,str) or role not in DEFAULT or not isinstance(skin,str) or (skin!=DEFAULT[role] and (skin not in p['owned'] or skin not in PRICES or PRICES[skin][0]!=role)):raise AccountError('skin')
-        d['owned'][k].setdefault('skins',dict(p['equipped']))[role]=skin
+        if not isinstance(role,str) or role not in DEFAULT or not isinstance(skin,str) or not skin_allowed(p,skin,k):raise AccountError('skin')
+        d['owned'][k]['skins']=paired_skins(skin)
     elif action=='character_upgrade':
         if k not in d['owned']:raise AccountError('character')
         v=d['owned'][k];lv=v['level']
@@ -154,7 +168,12 @@ def get_profile(c,uid,lock=False):
     row=c.execute('SELECT id,name,coins,owned,equipped FROM tb_accounts WHERE id=%s'+(' FOR UPDATE' if lock else ''),(uid,)).fetchone()
     if not row: raise AccountError('auth_required')
     p=profile(row); icon=c.execute('SELECT icon FROM tb_profiles WHERE account_id=%s',(uid,)).fetchone(); p['icon']=icon[0] if icon else 'nige'; p['characters']=class_data(c,uid)
-    for v in p['characters']['owned'].values():v.setdefault('skins',dict(p['equipped']))
+    for k,v in p['characters']['owned'].items():
+        old=v.get('skins',p['equipped'])
+        # Keep the previously equipped runner design; if default, preserve the oni design instead.
+        chosen=next((old.get(r) for r in DEFAULT if old.get(r) not in DEFAULT.values() and skin_allowed(p,old.get(r),k)),None)
+        v['skins']=paired_skins(chosen)
+    p['equipped']=dict(p['characters']['owned'].get(p['characters']['selected'],{}).get('skins',DEFAULT))
     return p
 
 def auth(c,token):
@@ -173,7 +192,7 @@ def migration(m):
     m=m if isinstance(m,dict) else {}; device=m.get('device')
     if not valid_token(device): return None,0,[],DEFAULT.copy()
     coins=m.get('coins',0); coins=min(coins,1000000) if type(coins) is int and coins>=0 else 0
-    owned=m.get('owned',[]); owned=sorted({x for x in owned if isinstance(x,str) and x in PRICES}) if isinstance(owned,list) else []
+    owned=m.get('owned',[]); owned=sorted({x for x in owned if isinstance(x,str) and x in PRICES and skin_suffix(x) not in SPECIAL_SKINS}) if isinstance(owned,list) else []
     equip=m.get('equipped',{}); equip=equip if isinstance(equip,dict) else {}
     equipped={r:equip[r] if isinstance(equip.get(r),str) and equip[r] in owned and PRICES[equip[r]][0]==r else v for r,v in DEFAULT.items()}
     return digest(device),coins,owned,equipped
@@ -228,15 +247,28 @@ def request(m):
         if action=='rename':
             n=name(m.get('name'));reserve_name(c,uid,n);c.execute('UPDATE tb_accounts SET name=%s WHERE id=%s',(n,uid))
         elif action in ('buy','equip'):
-            skin=m.get('skin'); role=m.get('role')
-            if not isinstance(skin,str) or not isinstance(role,str) or role not in DEFAULT or (skin!=DEFAULT[role] and (skin not in PRICES or PRICES[skin][0]!=role)): raise AccountError('skin')
-            if skin!=DEFAULT[role] and skin not in p['owned']:
-                if action!='buy': raise AccountError('skin')
-                price=PRICES[skin][1]
-                if p['coins']<price: raise AccountError('coins')
-                p['coins']-=price; p['owned'].append(skin)
-            d=p['characters'];d['owned'][d['selected']].setdefault('skins',dict(p['equipped']))[role]=skin;save_classes(c,uid,d)
-            p['equipped'][role]=skin
+            skin=m.get('skin');role=m.get('role');d=p['characters'];k=d['selected']
+            if not isinstance(skin,str) or not isinstance(role,str) or role not in DEFAULT or (skin not in PRICES and skin not in DEFAULT.values()):raise AccountError('skin')
+            suffix=skin_suffix(skin)
+            if action=='buy' and suffix in SPECIAL_SKINS:
+                canonical=skin_pair(skin,'runner')
+                if not skin_owned(p,skin):
+                    price=PRICES[canonical][1]
+                    if p['coins']<price:raise AccountError('coins')
+                    p['coins']-=price;p['owned'].append(canonical)
+                # Buying does not change the selected character or equipment.
+            elif action=='buy':
+                # Legacy paid items retain their ownership; common items are now free.
+                if not skin_owned(p,skin):
+                    price=PRICES[skin][1]
+                    if p['coins']<price:raise AccountError('coins')
+                    p['coins']-=price;p['owned'].append(skin_pair(skin,'runner'))
+                if not skin_allowed(p,skin,k):raise AccountError('skin')
+                d['owned'][k]['skins']=paired_skins(skin)
+            else:
+                if not skin_allowed(p,skin,k):raise AccountError('skin')
+                d['owned'][k]['skins']=paired_skins(skin)
+            save_classes(c,uid,d);p['equipped']=dict(d['owned'][k]['skins'])
             c.execute('UPDATE tb_accounts SET coins=%s,owned=%s,equipped=%s WHERE id=%s',(p['coins'],json.dumps(p['owned']),json.dumps(p['equipped']),uid))
         else: raise AccountError('bad_request')
         return dict(profile=get_profile(c,uid))

@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.13' # new room rules and live resume semantics
-RELEASE='20.13'
+VERSION='20.14' # new room rules and live resume semantics
+RELEASE='20.14'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -145,7 +145,7 @@ async def persist_match(r,awards,records=None,match_id=None):
     r['reward_pending']=False;r['reward_failed']=True
     if not r['closed'] and r['phase']=='result':send_state(r)
 
-SKIN_IDS={r:{'skin_'+r+'_'+i for i in (*ids,'whiteeye','shineeye','jewel')} for r,ids in {'runner':('border','racing','twilight','galaxy'),'oni':('border','racing','sunset','nova')}.items()}
+SKIN_IDS={r:{s for s,v in accounts.PRICES.items() if v[0]==r} for r in ('runner','oni')}
 def clean_skins(value):
     value=value if isinstance(value,dict) else {}
     return {r: value.get(r) if isinstance(value.get(r),str) and value[r] in SKIN_IDS[r] else ('oni' if r=='oni' else 'nige') for r in SKIN_IDS}
@@ -1579,7 +1579,7 @@ async def replay_cleanup_loop211():
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.13 listening',flush=True)
+        print('TAG BATTLE v20.14 listening',flush=True)
         asyncio.create_task(db_init_loop())
         asyncio.create_task(replay_cleanup_loop211())
         await tick_loop()
