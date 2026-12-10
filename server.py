@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.18' # new room rules and live resume semantics
-RELEASE='20.18'
+VERSION='20.19' # new room rules and live resume semantics
+RELEASE='20.19'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -571,6 +571,8 @@ def route_control209(a,target,ai,task,b,tick):
         fail(p);return None
     p.update(phase='flight',n=1,left=False);return route_input209(e,1)
 
+CPU_PLAN_DEADLINE=float('inf')
+
 def cpu_motion205(a,target,ai,task,b,others,tick):
     """Short horizon search using actual character physics, not old jump timing tables."""
     k=a.get('character','blue');fr=support(a);goal=target_support(target);key=(task,target.get('slot',goal))
@@ -592,7 +594,7 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
     if plan and not changed and tick<plan['until']:
         return plan['move'],False,plan['hold']
     # Spread expensive decisions among bots; immediate charge/rescue stops remain outside this planner.
-    if tick%3 != a.get('slot',0)%3:
+    if tick%3 != a.get('slot',0)%3 or time.monotonic()>=CPU_PLAN_DEADLINE:
         return (plan['move'],False,plan['hold']) if plan else (0,False,False)
     failures=ai.setdefault('failed208',[])
     failures[:]=[f for f in failures if tick<f[5]][-16:]
@@ -1092,14 +1094,26 @@ def state(r,slot):
     motion={a['slot']:r['inputs'][a['slot']]['move'] for a in [r['b'],*runners] if a is r['b'] or not masked(a).get('hidden')}
     # Only the recipient's own input acknowledgements are needed by prediction.
     return dict(type='state',crystals=r.get('crystals',[]),crystalBank=r.get('crystalBank',0),playerNames=r['player_names'],ranked=r.get('ranked',False),canRematch=bool(r.get('mode')=='match' and not r.get('ranked') and not r.get('reserved') and len(r['clients'])>=2 and len(r['clients'])==sum(not a['bot'] for a in r['actors'].values())),mode=r.get('mode','room'),you=slot,reward=match_reward(r,slot),rewardPending=bool(r.get('reward_pending')),rewardFailed=bool(r.get('reward_failed')),map=r['active_map'],a=masked(primary),b=r['b'],extra=[masked(a) for a in runners if a is not primary],count=len(r['actors']),humanCount=len(r['clients']),remaining=len(alive(r)),caught=bool(self_actor.get('caught')),elapsed=r['ticks']/60,limit=r['limit'],winner=r['winner'],results=result_rows(r) if r['winner'] else None,tick=r['ticks'],round=r['round'],acks={role:inp['ack']},moves={role:inp['move']},hold=inp.get('hold',False),motion=motion,names=names,cd=cd,cdmax=[ability_cd(n,i)*r.get('cd_scale',1) for i,n in enumerate(names)],mineCDMax=r.get('mineCDMax',5)*r.get('cd_scale',1),skillMode=r.get('skill_mode','all'),reserved=list(r['reserved']),roomRematch=not r['reserved'] and not r.get('departed') and len(r['clients'])==sum(not a['bot'] for a in r['actors'].values()),startIn=max(0,r['start']-time.monotonic()),shots=r['shots'],mines=[dict(r=dict(zip(('l','t','r','b'),m['rect'])),t=m['t']) for m in r['mines']],fx=r['fx'],clone=r['clone'],recall=r['recall'],blast=r['blast'],blockades=r['blockades'],mushroom=r['mushroom'],events=r['events'])
+def compact_actor219(a):
+    # Preserve every field used by prediction; avoid long binary-float strings on the wire.
+    return {k:round(v,3) if type(v) is float else v for k,v in a.items()}
+
+def compact_state219(m):
+    for k in ('a','b','clone'):
+        if m.get(k) is not None:m[k]=compact_actor219(m[k])
+    m['extra']=[compact_actor219(a) for a in m['extra']]
+    for k in ('elapsed','startIn'):m[k]=round(m[k],4)
+    m['cd']=[round(v,3) for v in m['cd']]
+    return m
+
 def send_state(r):
     for slot,ws in list(r['clients'].items()):
         transport=getattr(ws,'transport',None)
         pending=transport.get_write_buffer_size() if transport else 0
         if pending>262144:
             asyncio.create_task(ws.close(1013,'Connection congested'));continue
-        if pending>65536 and not r['winner'] and not r['events']:continue
-        broadcast([ws],pack(state(r,slot)))
+        if pending>16384 and not r['winner'] and not r['events']:continue
+        broadcast([ws],pack(compact_state219(state(r,slot))))
     r['events']=[]
 def new_input(): return dict(move=0,jump=False,hold=False,skill=False,ult=False,last=time.monotonic(),seq=0,ack=0)
 def slots(r):
@@ -1532,11 +1546,17 @@ async def handler(ws):
 # Authoritative fixed-step simulation
 # ---------------------------------------------------------------------------
 async def tick_loop():
-    global BARRICADES
+    global BARRICADES,CPU_PLAN_DEADLINE
     next_tick=time.monotonic()
+    rotation=0
     while True:
         now=time.monotonic()
-        for r in list(rooms.values()):
+        CPU_PLAN_DEADLINE=now+.010
+        active_rooms=list(rooms.values())
+        if active_rooms:
+            rotation=(rotation+1)%len(active_rooms)
+            active_rooms=active_rooms[rotation:]+active_rooms[:rotation]
+        for r in active_rooms:
             expire_reservations(r,now)
             if r['closed']: continue
             if r.get('mode')=='match' and r['phase'] in ('queue','select','recover'):
@@ -1591,6 +1611,7 @@ async def tick_loop():
                         asyncio.create_task(persist_match(r,awards,records,r['match_id']))
             # Send capture events immediately, rather than waiting for the next 30 Hz snapshot.
             if r['ticks']%2==0 or r['winner'] or 'tag' in r['events']: send_state(r)
+        CPU_PLAN_DEADLINE=float('inf')
         next_tick+=DT
         if next_tick<time.monotonic()-.1: next_tick=time.monotonic()
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
@@ -1607,7 +1628,7 @@ async def replay_cleanup_loop211():
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.18 listening',flush=True)
+        print('TAG BATTLE v20.19 listening',flush=True)
         asyncio.create_task(db_init_loop())
         asyncio.create_task(replay_cleanup_loop211())
         await tick_loop()
