@@ -177,7 +177,7 @@ def get_profile(c,uid,lock=False):
         # Keep the previously equipped runner design; if default, preserve the oni design instead.
         chosen=next((old.get(r) for r in DEFAULT if old.get(r) not in DEFAULT.values() and skin_allowed(p,old.get(r),k)),None)
         v['skins']=paired_skins(chosen)
-    p['equipped']=dict(p['characters']['owned'].get(p['characters']['selected'],{}).get('skins',DEFAULT))
+    p['equipped']=dict(p['characters']['owned'].get(p['characters']['selected'],{}).get('skins',DEFAULT));p['rating']=rating(c,uid)
     return p
 
 def auth(c,token):
@@ -289,7 +289,7 @@ def award(match_id,awards,records=None):
                     d=class_data(c,uid);k=v['character']
                     if k in d['owned']:d['owned'][k]['xp']+=int(v['xp']);save_classes(c,uid,d)
             if records and slot in records:
-                v=records[slot];get_profile(c,uid,lock=True);old=rating(c,uid);delta=max(0,old+(25 if v['won'] else -25))-old if v['ranked'] else 0
+                v=records[slot];get_profile(c,uid,lock=True);old=rating(c,uid);delta=max(0,old+int(v.get('rating_delta',25 if v['won'] else -25)))-old if v['ranked'] else 0
                 if c.execute('INSERT INTO tb_match_history(match_id,account_id,played,role,won,points,ranked,delta,map) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING match_id',(match_id,uid,v['played'],v['role'],int(v['won']),coins,int(v['ranked']),delta,v['map'])).fetchone() and v['ranked']:
                     c.execute('INSERT INTO tb_profiles(account_id,rating) VALUES(%s,%s) ON CONFLICT(account_id) DO UPDATE SET rating=excluded.rating',(uid,old+delta))
             p=get_profile(c,uid)
@@ -436,9 +436,10 @@ def history211(c,uid):
                 actors=frames[0].get('actors',[]) if frames else []
                 by_id[rid]=dict(id=rid,played=r['played'],mode=r['mode'],won=None,participants=[{k:a[k] for k in ('slot','name','skin','character','kind') if k in a} for a in actors])
         by_id[rid]['replay']=r
-    for rid,played,won in c.execute('SELECT match_id,played,won FROM tb_match_history WHERE account_id=%s ORDER BY played DESC,match_id LIMIT 20',(uid,)).fetchall():
+    for rid,played,won,ranked,delta in c.execute('SELECT match_id,played,won,ranked,delta FROM tb_match_history WHERE account_id=%s ORDER BY played DESC,match_id LIMIT 20',(uid,)).fetchall():
         if rid in by_id:by_id[rid]['won']=bool(won)
         else:by_id[rid]=dict(id=rid,played=played,won=bool(won),participants=[],mode='match')
+        by_id[rid].update(ranked=bool(ranked),delta=delta)
     result=sorted(by_id.values(),key=lambda r:(r['played'],r['id']),reverse=True)
     return [r for i,r in enumerate(result) if i<20 or r.get('replay',{}).get('purchased')]
 
