@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.22.2' # new room rules and live resume semantics
-RELEASE='20.22.2'
+VERSION='20.22.3' # new room rules and live resume semantics
+RELEASE='20.22.3'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -276,8 +276,8 @@ BALANCE = {
     'wallHeight': 150,
     'wallLife': 5,
     'normSpeed': 1.05, 'floaterDuration': 1.2, 'floaterRecharge': 0.8, 'kletDuration': 1.3,
-    'sprinMax': 1.1, 'sprinMin': 0.8, 'sprinGauge': 1.2,
-    'prideNormal': 0.8, 'prideBoost': 1.4, 'prideTime': 5,
+    'sprinMax': 1.1, 'sprinMin': 0.8, 'sprinGauge': 1.5,
+    'prideNormal': 0.8, 'prideBoost': 1.4, 'prideTime': 5, 'prideEnemySlow': 0.7, 'prideEnemyTime': 2,
     'reviraSlow': 0.65, 'reviraTime': 7, 'reviraRescueExtra': 3,
     'crystalMax': 4, 'crystalCapacity': 20, 'crystalReviveCost': 10,
 
@@ -380,7 +380,8 @@ def class_speed(a,d):
         lv=a.get('level',1);g=a.get('energy',1.)
         a['energy']=clamp(g+DT*BALANCE['sprinGauge']*((.55+.02*(lv-1)) if not d and a['ground'] else -.18 if d else 0),0,1)
     mult=speed_multiplier2221(a)
-    for timer in ('prideBoostTime','reviraSlowTime'):
+    if a['kind']=='runner' and a.get('prideEnemyTime',0)>1e-8:mult*=BALANCE['prideEnemySlow']
+    for timer in ('prideBoostTime','reviraSlowTime','prideEnemyTime'):
         if a.get(timer,0)>0:a[timer]=max(0.,a[timer]-DT)
     return mult
 def class_wall(a):
@@ -669,14 +670,19 @@ def route_control209(a,target,ai,task,b,tick):
         progress=[e for e in options if hops[e[0]]<hops[fr]]
         if progress:options=progress
         def cost(e):
-            risk=max(0,135-distance((e[8],PLATFORMS[e[0]][1]-15),center(b)))*2 if task!='hunt' else 0
+            risk=max(0,135-distance((e[8],PLATFORMS[e[0]][1]-15),center(b)))*2 if a['kind']=='runner' else 0
             return abs(e[1]-a['x'])+e[7]*4+hops[e[0]]*240+e[9]*100+max(0,e[9]+.05-a.get('energy',1))*500+risk+(abs(e[8]-target['x'])*.6 if e[0]==goal else 0)
         e=min(options,key=cost);p=ai['route209']=dict(e=e,phase='approach',**{'from':fr},goal=goal,task=task,deadline=tick+max(120,int(abs(e[1]-a['x'])/2)+90))
         ai.pop('motion',None)
     e=p['e'];dx=e[1]-a['x'];slide=a.get('slide',0)
+    # Sprint routes are generated at full energy; charge at safe launch sites instead of repeatedly missing the jump.
+    if k=='yellow' and fr not in RULES.get(ACTIVE_MAP,{}).get('ice',[]) and a['ground'] and a.get('energy',1)<.95 and abs(dx)<16 and (a['kind']=='oni' or distance(center(a),center(b))>260):return 0,False,False
     if k in ('cyan','green') and a.get('energy',1)<min(1,e[9]+.07) and distance(center(a),center(target if task=='hunt' else b))>200:return 0,False,False
     ice=fr in RULES.get(ACTIVE_MAP,{}).get('ice',[]) and k!='purple'
-    if abs(dx)>(9 if ice else 3):return sign(dx-slide*.12 if ice else dx),False,False
+    if abs(dx)>(9 if ice else 3):
+        if a['kind']=='runner' and crosses_oni2223(a,e[1],a['y'],b):
+            fail(p);return None
+        return sign(dx-slide*.12 if ice else dx),False,False
     # Current position, class level, energy and velocity may differ from the offline route.
     # A single bounded check prevents committing an invalid launch.
     if time.monotonic()>=CPU_PLAN_DEADLINE:return 0,False,False
@@ -816,6 +822,9 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
     ai['motion']=dict(move=d,hold=h,until=tick+(min(10,(30,24,21,18)[ai.get('difficulty',1)]) if urgent else (30,24,21,18)[ai.get('difficulty',1)]),jump208=j,origin208=(a['x'],a['y'],target['x'],target['y']))
     return d,j,h
 
+def crosses_oni2223(a,x,y,b):
+    return abs(a['y']-b['y'])<55 and abs(y-b['y'])<55 and min(a['x'],x)-30<=b['x']<=max(a['x'],x)+30 and abs(a['x']-b['x'])>5 and (x-a['x'])*(b['x']-a['x'])>0
+
 def bot_control(r,slot):
     a=r['actors'][slot];ai=r['botAI'][slot];level=r.get('bot_difficulties',{}).get(slot,r['difficulty']);tick=r['ticks'];b=r['b'];k=a.get('character','blue')
     ai['difficulty']=level
@@ -825,6 +834,10 @@ def bot_control(r,slot):
     if a['kind']=='oni':
         if others:target=min(others,key=lambda q:distance(center(a),center(q))+min(8,route_hops209(a,target_support(q),target_support(a)))*105)
         task='hunt'
+        if k=='purple' and target is not None:
+            nearby=[c for c in r.get('crystals',[]) if c['support'] in ACTIVE_IDS and c['support']==fr and abs(c['x']-a['x'])<min(150, distance(center(a),center(target))*.8+35)]
+            if nearby:
+                c=min(nearby,key=lambda c:abs(c['x']-a['x']));target=dict(x=c['x'],y=PLATFORMS[c['support']][1],size=30,ground=True,ghost=0);task='crystal'
     else:
         prev=ai.get('oniSample2222')
         if prev and tick>prev[2] and b.get('tele',0)==prev[3]:
@@ -835,7 +848,7 @@ def bot_control(r,slot):
         ai['oniSample2222']=(b['x'],b['y'],tick,b.get('tele',0))
         captives=[q for q in r['actors'].values() if q.get('caught') and not q.get('eliminated') and q.get('rescues',0)<1 and q['slot'] not in r.get('departed',set())]
         if captives and threat>190:
-            eligible=[q for q in captives if distance(center(q),center(b))>max(155,distance(center(q),center(a))*.80+65)]
+            eligible=[q for q in captives if distance(center(q),center(b))>max(155,distance(center(q),center(a))*.80+65) and not crosses_oni2223(a,q['x'],q['y'],b)]
             if eligible:
                 q=min(eligible,key=lambda q:distance(center(q),center(a)));target=q;task='rescue'
                 if overlap(box(a),box(q)):ai.pop('motion',None);ai['task']=('rescue',q['slot']);return 0,False,False
@@ -843,7 +856,7 @@ def bot_control(r,slot):
             blocked=ai.setdefault('crystalAvoid208',{});
             for key in list(blocked):
                 if tick>=blocked[key]:del blocked[key]
-            candidates=[c for c in r['crystals'] if (c['support'],round(c['x'])) not in blocked and c['support'] in ACTIVE_IDS and distance((c['x'],c['y']),center(b))>max(150,distance((c['x'],c['y']),center(a))*.85+70)]
+            candidates=[c for c in r['crystals'] if (c['support'],round(c['x'])) not in blocked and c['support'] in ACTIVE_IDS and distance((c['x'],c['y']),center(b))>max(150,distance((c['x'],c['y']),center(a))*.85+70) and not crosses_oni2223(a,c['x'],PLATFORMS[c['support']][1],b)]
             if candidates:
                 c=min(candidates,key=lambda c:distance((c['x'],c['y']),center(a))+min(8,route_hops209(a,c['support'],target_support(a)))*120+sum(max(0,65-distance((c['x'],c['y']),center(q))) for q in others)-(160 if ai.get('crystalAttempt208',((None,None),))[0]==(c['support'],round(c['x'])) else 0))
                 key=(c['support'],round(c['x']));dist_now=distance((c['x'],c['y']),center(a));attempt=ai.get('crystalAttempt208')
@@ -1118,6 +1131,14 @@ def restore204(r,a,helper=None,revival=False):
     return True
 
 def crystals204(r):
+    # Pride Oni can collect even when the runner bank is full.
+    b=r['b']
+    if b.get('character')=='purple' and not b.get('caught') and b['slot'] not in r.get('departed',set()) and not embedded_in_stage(b):
+        for c in r.get('crystals',[])[:]:
+            if point_rect_dist(c['x'],c['y'],box(b))<11:
+                r['crystals'].remove(c);event(r,'crystal');fx(r,c['x'],c['y'],24,'#c995ff')
+                for q in r['actors'].values():
+                    if q['kind']=='runner':q['prideEnemyTime']=BALANCE['prideEnemyTime']
     crystals=r.setdefault('crystals',[]);r.setdefault('crystalBank',0)
     if r['crystalBank']<BALANCE['crystalCapacity']:
         for c in crystals[:]:
@@ -1137,6 +1158,8 @@ def crystals204(r):
 
 def update_effects(r):
     runners=alive(r); b=r['b']
+    for q in r['actors'].values():
+        if q.get('caught') and q.get('prideEnemyTime',0)>0:q['prideEnemyTime']=max(0.,q['prideEnemyTime']-DT)
     for k in ('recall','blast'):
         v=r[k]
         if not v: continue
@@ -1231,22 +1254,22 @@ def result_rows(r):
     runners=[i for i,a in r['actors'].items() if a['kind']=='runner']
     survived={i:min(elapsed,r['stats'][i]['caughtAt']) if r['stats'][i]['caughtAt'] is not None else elapsed for i in runners}
     caught=sum(r['stats'][i]['caughtAt'] is not None for i in runners)
-    survivors=len(runners)-caught
+    survivors=sum(not r['actors'][i].get('eliminated') and i not in r.get('departed',set()) for i in runners)
     rows=[]
     for i,v in sorted(r['stats'].items()):
-        a=r['actors'][i]; runner=a['kind']=='runner'; escaped=runner and v['caughtAt'] is None and r['winner']=='RUNNER WINS!'
+        a=r['actors'][i]; runner=a['kind']=='runner'; escaped=runner and not a.get('eliminated') and i not in r.get('departed',set()) and r['winner']=='RUNNER WINS!'
         victory_bonus=BALANCE['scoreVictory'+str(survivors)] if escaped else 0
         move=math.floor((v['distance']+1e-7)/BALANCE['scoreDistanceUnit'])
         if runner:
             duration=survived[i]
             points=move+100*v.get('rescues',0)+math.floor(duration+1e-7)*BALANCE['scoreSurvive']+int(escaped)*BALANCE['scoreEscape']+victory_bonus+min(v['nearTicks'],round(duration*60))//60*BALANCE['scoreNear']
             # Survival time determines rank; equal times share a rank. Surviving beats a final-tick capture.
-            rank=1+sum((r['stats'][j]['caughtAt'] is None,survived[j])>(v['caughtAt'] is None,duration) for j in runners)
+            rank=1+sum((not r['actors'][j].get('eliminated') and j not in r.get('departed',set()),survived[j])>(not a.get('eliminated') and i not in r.get('departed',set()),duration) for j in runners)
         else:
             duration=None; rank=None
             points=move+caught*BALANCE['scoreCatch'+str(len(runners))]
             if r['winner']=='ONI WINS!' and caught==len(runners): points+=math.floor(max(0,r['limit']-elapsed)+1e-7)*BALANCE['scoreRemaining']
-        rows.append(dict(slot=i,role=a['kind'],skin=a.get('skin','oni' if a['kind']=='oni' else 'nige'),bot=a.get('bot',False),name=('CPU '+str(i+1) if a.get('bot') else r.get('player_names',{}).get(i,player_name('',i))),character=a.get('character','blue'),rescues=v.get('rescues',0),skill=v['skill'],ult=v['ult'],caughtAt=v['caughtAt'],survival=duration,escaped=escaped,rank=rank,points=points,victoryBonus=victory_bonus,caught=caught if not runner else None))
+        rows.append(dict(slot=i,role=a['kind'],skin=a.get('skin','oni' if a['kind']=='oni' else 'nige'),bot=a.get('bot',False),name=('CPU '+str(i+1) if a.get('bot') else r.get('player_names',{}).get(i,player_name('',i))),character=a.get('character','blue'),rescues=v.get('rescues',0),skill=v['skill'],ult=v['ult'],caughtAt=v['caughtAt'],survival=duration,escaped=escaped,eliminated=bool(a.get('eliminated')),restrained=bool(a.get('caught') and not a.get('eliminated')),rank=rank,points=points,victoryBonus=victory_bonus,caught=caught if not runner else None))
     return rows
 
 def match_reward(r,slot):
@@ -1480,7 +1503,7 @@ def remove_room(r,reason):
 # ---------------------------------------------------------------------------
 WATCHERS={}
 def watch_frame(r):
-    actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),eliminated=bool(a.get('eliminated')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),character=a.get('character'),rescues=a.get('rescues',0),rescueProgress=a.get('rescueProgress',0),rescueNeed=a.get('rescueNeed',1.2),energy=a.get('energy',1),extraJump=a.get('extraJump',1),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime','prideBoostTime','reviraSlowTime')}) for i,a in r['actors'].items()]
+    actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),eliminated=bool(a.get('eliminated')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),character=a.get('character'),rescues=a.get('rescues',0),rescueProgress=a.get('rescueProgress',0),rescueNeed=a.get('rescueNeed',1.2),energy=a.get('energy',1),extraJump=a.get('extraJump',1),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime','prideBoostTime','reviraSlowTime','prideEnemyTime')}) for i,a in r['actors'].items()]
     return dict(type='watch_state',crystals=r.get('crystals',[]),crystalBank=r.get('crystalBank',0),map=r['active_map'],tick=r['ticks'],elapsed=round(r['ticks']/60,3),limit=r['limit'],winner=r['winner'],actors=actors,shots=[dict(x=round(x['x'],1),y=round(x['y'],1)) for x in r['shots']],fx=r['fx'][:16],blockades=r['blockades'][:8],events=r['events'][:16])
 
 async def persist_replay(data):
@@ -1821,7 +1844,7 @@ def prepare_runtime221():
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.22.2 listening',flush=True)
+        print('TAG BATTLE v20.22.3 listening',flush=True)
         asyncio.create_task(db_init_loop())
         asyncio.create_task(replay_cleanup_loop211())
         await tick_loop()

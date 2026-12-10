@@ -1,3 +1,7 @@
+# TAG BATTLE v20.22.3
+
+Deploy all server files together with v20.22.3 client. Pride Oni crystal effect, Sprin gauge ×1.5, restrained victory, bot approach safety. No DB schema change.
+
 # TAG BATTLE v20.22.2
 
 - Lv1: Norm speed ×1.05; Floater duration ×1.2, recharge time ×0.8; Klet wall duration ×1.3; Sprin max/min ×1.1/0.8 (0.72–1.705), energy change rate ×1.2; Bouncer unchanged. Pride base 0.8, crystal pickup gives 1.4 for 5s, refreshes timer without stacking, old level bonus +0.003/level retained, terrain/status immunity retained. Oni cannot collect crystals under existing rules. Revira Oni capture sets 7s self-speed factor 0.65, refreshes on each capture; teammate rescue remains 4.2s (1.2+3).
