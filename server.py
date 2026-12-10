@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.22.4' # new room rules and live resume semantics
-RELEASE='20.22.4'
+VERSION='20.22.5' # new room rules and live resume semantics
+RELEASE='20.22.5'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -280,7 +280,7 @@ BALANCE = {
     'sprinMax': 1.1, 'sprinMin': 0.8, 'sprinGauge': 1.5,
     'prideNormal': 0.8, 'prideBoost': 1.4, 'prideTime': 5, 'prideEnemySlow': 0.7, 'prideEnemyTime': 2,
     'reviraSlow': 0.65, 'reviraTime': 7, 'reviraRescueExtra': 3,
-    'crystalMax': 4, 'crystalCapacity': 20, 'crystalReviveCost': 10,
+    'crystalMax': 4, 'crystalCapacity': 20, 'crystalReviveCost': 20,
 
     # Result scoring (whole completed seconds and distance units).
     'scoreSurvive': 1, 'scoreEscape': 200, 'scoreDistanceUnit': 100,
@@ -341,8 +341,7 @@ def can_tag(a,b):
     if a.get('dash',0)>0 or a.get('tagGrace',0)>0 or not overlap(box(a),box(b)) or embedded_in_stage(a) or embedded_in_stage(b) or any(mushroom_pass(q) and any(overlap(box(q),(l,t,l+w,t+h)) for l,t,w,h in WALLS) for q in (a,b)): return False
     x,y=box(a),box(b)
     if any(max(x[0],y[0])<l+w and min(x[2],y[2])>l and ((a['y']-a['size']/2<t)!=(b['y']-b['size']/2<t)) for i,(l,t,w,h) in enumerate(PLATFORMS) if i in ACTIVE_IDS and i in RULES.get(ACTIVE_MAP,{}).get('oneWay',[])): return False
-    e=min(a['size'],b['size'])*.035
-    return min(x[2],y[2])-max(x[0],y[0])>e and min(x[3],y[3])-max(x[1],y[1])>e
+    return True
 def center(a): return (a['x'],a['y']-a['size']/2)
 def distance(a,b): return math.hypot(a[0]-b[0],a[1]-b[1])
 def ghost_visible(a,b): return not a.get('ghost') or distance(center(a),center(b))<BALANCE['ghostRange']
@@ -397,7 +396,7 @@ def speed_multiplier2221(a):
     if k=='yellow':
         low=.90*BALANCE['sprinMin'];high=1.55*BALANCE['sprinMax'];return low+(high-low)*g
     if k=='blue':return grow(a,1.05,1.25)+(.1*a.get('near224',0) if lv==10 and a['kind']=='runner' else 0)
-    if k=='purple':return grow(a,1.3,1.5) if a.get('prideBoostTime',0)>1e-8 else min(1.1,.8*1.015**a.get('prideCount224',0)) if lv==10 else .8
+    if k=='purple':return grow(a,1.3,1.5) if a.get('prideBoostTime',0)>1e-8 else min(1.2,.8*1.02**min(21,a.get('prideCount224',0))) if lv==10 else .8
     if k=='orange':return .96
     if k=='pink':return grow(a,.6,.5) if a.get('reviraSlowTime',0)>1e-8 else .95
     return 1
@@ -449,8 +448,8 @@ def physics(a, direction, jump, hold=False):
         else: a['slide']=0; travel+=direction*speed*DT
         if k!='cyan' and jump and (not a['slow'] or a['kind']=='runner') and (a['ground'] or a.get('airJump') or (k=='orange' and a.get('extraJump',1))):
             if not a['ground']: a['airJump']=max(0,a.get('airJump',0)-1);a['extraJump']=max(0,a.get('extraJump',1)-1)
-            a['vy']=-650*({'green':.78,'yellow':1.3 if lv==10 else 1.,'orange':grow(a,.83,.93) if not a['ground'] else grow(a,.92,1.1)}.get(k,1))*(BALANCE['mushroomJump'] if mushroom_pass(a) else 1); a['ground']=False
-            if k=='yellow' and lv==10:a['energy']=min(1.,a['energy']+.1)
+            a['vy']=-650*({'green':.85,'yellow':1.3 if lv==10 else 1.,'orange':grow(a,.83,.93) if not a['ground'] else grow(a,.92,1.1)}.get(k,1))*(BALANCE['mushroomJump'] if mushroom_pass(a) else 1); a['ground']=False
+            if k=='yellow' and lv==10:a['energy']=min(1.,a['energy']+.5)
     if a.get('dash',0)>0:
         travel=a.get('dashDir',1)*BALANCE['dashSpeed']*min(DT,a['dash']); a['dash']=max(0,a['dash']-DT)
         if a['dash']<1e-8: a['dash']=0; a['tagGrace']=max(a['tagGrace'],DT)
@@ -480,8 +479,9 @@ def physics(a, direction, jump, hold=False):
     k=a.get('character','blue')
     a['climbing224']=False
     if special and (a.get('energy',1)>0 or (k=='cyan' and lv==10 and ceiling_contact(a))) and (k=='cyan' or class_wall(a)) and not a.get('wallJump224',0):
-        if not (k=='cyan' and lv==10 and ceiling_contact(a)):a['energy']=max(0,a.get('energy',1)-DT/(grow(a,2.,3.5) if k=='cyan' else grow(a,2.3,3.3)))
-        a['vy']=(-185 if k=='cyan' else -220*(1.5 if lv==10 else 1))-1350*DT;a['climbing224']=k=='green'
+        if k=='cyan' and lv==10 and ceiling_contact(a):a['energy']=min(1.,a.get('energy',1.)+DT/grow(a,2.4,2.0))
+        else:a['energy']=max(0,a.get('energy',1)-DT/(grow(a,2.,3.5) if k=='cyan' else grow(a,2.3,3.3)))
+        a['vy']=(-240 if k=='cyan' else -220*(1.5 if lv==10 else 1))-1350*DT;a['climbing224']=k=='green'
     old=a['y']; a['vy']=min(900,a['vy']+1350*(BALANCE['shrinkGravity'] if a['kind']=='runner' and a['size']<30 else 1)*DT); a['y']+=a['vy']*DT; a['ground']=False
     def vertical_metric(p):
         l,t,w,k=p
@@ -519,8 +519,8 @@ def fast_prediction221(a,d,jump,hold=False):
     else:a['slide']=0;travel=d*(240*mult)*DT
     if k!='cyan' and jump and (a['ground'] or (k=='orange' and a.get('extraJump',1))):
         if not a['ground']:a['extraJump']=max(0,a.get('extraJump',1)-1)
-        a['vy']=-650*({'green':.78,'yellow':1.3 if lv==10 else 1.,'orange':grow(a,.83,.93) if not a['ground'] else grow(a,.92,1.1)}.get(k,1));a['ground']=False
-        if k=='yellow' and lv==10:a['energy']=min(1.,a['energy']+.1)
+        a['vy']=-650*({'green':.85,'yellow':1.3 if lv==10 else 1.,'orange':grow(a,.83,.93) if not a['ground'] else grow(a,.92,1.1)}.get(k,1));a['ground']=False
+        if k=='yellow' and lv==10:a['energy']=min(1.,a['energy']+.5)
     if a.get('wallJump224',0)>0:
         travel=a['wallJumpDir224']*240*grow(a,1.,1.5)*DT;a['wallJump224']=max(0.,a['wallJump224']-DT)
     oldx=a['x'];x=oldx+travel;y=a['y']
@@ -533,8 +533,9 @@ def fast_prediction221(a,d,jump,hold=False):
     if (x==35 and a['slide']<0) or (x==1065 and a['slide']>0):a['slide']=0
     a['climbing224']=False
     if special and (a.get('energy',1)>0 or (k=='cyan' and lv==10 and ceiling_contact(a))) and (k=='cyan' or class_wall(a)) and not a.get('wallJump224',0):
-        if not (k=='cyan' and lv==10 and ceiling_contact(a)):a['energy']=max(0,a.get('energy',1)-DT/(grow(a,2.,3.5) if k=='cyan' else grow(a,2.3,3.3)))
-        a['vy']=(-185 if k=='cyan' else -220*(1.5 if lv==10 else 1))-1350*DT;a['climbing224']=k=='green'
+        if k=='cyan' and lv==10 and ceiling_contact(a):a['energy']=min(1.,a.get('energy',1.)+DT/grow(a,2.4,2.0))
+        else:a['energy']=max(0,a.get('energy',1)-DT/(grow(a,2.,3.5) if k=='cyan' else grow(a,2.3,3.3)))
+        a['vy']=(-240 if k=='cyan' else -220*(1.5 if lv==10 else 1))-1350*DT;a['climbing224']=k=='green'
     old=y;vy=min(900,a['vy']+1350*DT);y+=vy*DT;ground=False
     for l,t,w,h in TOPS if vy>=0 else BOTTOMS:
         if not (x+15>l and x-15<l+w):continue
@@ -1159,7 +1160,7 @@ def restore204(r,a,helper=None,revival=False):
     if revival:
         pos=revival_ground2221(r,a)
         if pos is None:return False
-    a.update(caught=False,eliminated=False,rescues=1,rescueProgress=0.,tagGrace=2.,vy=0.,energy=1.,extraJump=max_air(a))
+    a.update(caught=False,eliminated=False,rescues=1,rescueProgress=0.,restraintTime225=None,restraintRunning225=False,tagGrace=2.,vy=0.,energy=1.,extraJump=max_air(a))
     a['tele']+=1
     if revival:
         a.update(x=pos[0],y=pos[1],ground=True,slide=0.,knock=0.,knockTime=0.,prideBoostTime=0.)
@@ -1260,20 +1261,31 @@ def update_effects(r):
     for a in runners:
         if can_tag(a,b) and not shield_contact(r,a,b):
             a['caught']=True; a['tele']+=1; a['rescueNeed']=grow(b,4.,6.) if b.get('character')=='pink' else 1.2; a['eliminated']=bool(a.get('rescues',0));
-            instant=a.get('character')=='pink' and a.get('level')==10 and not a.get('instant224');one=b.get('character')=='pink' and b.get('level')==10 and not b.get('one224')
-            if one:b['one224']=True; a['eliminated']=not instant
+            instant=a.get('character')=='pink' and a.get('level')==10 and not a.get('instant224')
+            a['restraintTime225']=18. if b.get('character')=='pink' and b.get('level')==10 and not a['eliminated'] and not instant else None
+            a['restraintRunning225']=False
             if instant:a['instant224']=True;a['eliminated']=False
             if a['eliminated']:r.setdefault('eliminatedOrder',[]).append(a['slot'])
             if b.get('character')=='pink':b['reviraSlowTime']=grow(b,7.,6.)
             a['prideBoostTime']=0.
             a['rescueProgress']=0.;a['ghost']=0; event(r,'tag'); r['fx'].append(dict(kind='capture',x=center(a)[0],y=center(a)[1],r=64,t=.65,color=RED));
             if a['slot'] in r.get('stats',{}): r['stats'][a['slot']]['caughtAt']=r['ticks']/60
-            if one:event(r,'oneCapture224');r['fx'].append(dict(kind='oneCapture224',x=a['x'],y=a['y']-a['size'],r=40,t=1.5,color='#ffb6d9'))
             if instant:
                 used=a.get('rescues',0);restore204(r,a);a['rescues']=used;event(r,'instantRevive224');r['fx'].append(dict(kind='instantRevive224',x=a['x'],y=a['y']-a['size'],r=40,t=1.5,color='#8fffc5'))
         elif r['clone'] and can_tag(a,r['clone']):
             if not shield_contact(r,a,r['clone']): a['stun']=max(a['stun'],BALANCE['cloneStun'])
             r['clone']=None; r['cloneTime']=0; fx(r,*center(a),45,RED); event(r,'cloneHit')
+    # A Lv.10 Revira Oni's restraint counts only while at least 500px away.
+    for captive in r['actors'].values():
+        if not captive.get('caught') or captive.get('eliminated') or captive.get('restraintTime225') is None or captive['slot'] in r.get('departed',set()):continue
+        captive['restraintRunning225']=distance(center(captive),center(b))>=500-1e-7
+        if captive['restraintRunning225']:
+            captive['restraintTime225']=max(0.,captive['restraintTime225']-DT)
+            if captive['restraintTime225']<=1e-8:
+                captive.update(eliminated=True,restraintTime225=None,restraintRunning225=False,rescueProgress=0.)
+                r.setdefault('eliminatedOrder',[]).append(captive['slot'])
+                captive['tele']+=1
+                event(r,'timedCapture225');r['fx'].append(dict(kind='timedCapture225',x=captive['x'],y=captive['y']-captive['size'],r=40,t=1.5,color='#ffb6d9'))
     # A captive is visible, immobile and can be rescued once by a teammate.
     # All captives lose immediately, before any rescue can complete.
     if alive(r):
@@ -1412,7 +1424,12 @@ def lobby(r,notice=''):
 def room_class(r,i):
     if i not in r['clients'] and i not in r.get('reserved',{}):
         k=r.setdefault('bot_classes',{}).setdefault(i,random.choice(tuple(accounts.CLASSES)))
-        return dict(character=k,level=1)
+        # Use the actual selected character level of humans, rounded half-up.
+        if r.get('mode')=='match':
+            human_levels=[room_class(r,j)['level'] for j in sorted(set(r['clients'])|set(r.get('reserved',{})))]
+            level=(2*sum(human_levels)+len(human_levels))//(2*len(human_levels)) if human_levels else 1
+        else:level=r.get('bot_levels225',{}).get(i,1)
+        return dict(character=k,level=max(1,min(10,level)))
     info=r.get('player_classes',{}).get(i,{})
     owned=info.get('owned',{'blue':{'level':1}})
     k=info.get('selected','blue')
@@ -1549,7 +1566,7 @@ def remove_room(r,reason):
 # ---------------------------------------------------------------------------
 WATCHERS={}
 def watch_frame(r):
-    actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),eliminated=bool(a.get('eliminated')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),character=a.get('character'),level=a.get('level',1),near224=a.get('near224',0),normSlow224=a.get('normSlow224',1),prideCount224=a.get('prideCount224',0),rescues=a.get('rescues',0),rescueProgress=a.get('rescueProgress',0),rescueNeed=a.get('rescueNeed',1.2),energy=a.get('energy',1),extraJump=a.get('extraJump',1),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime','prideBoostTime','reviraSlowTime','prideEnemyTime')}) for i,a in r['actors'].items()]
+    actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),eliminated=bool(a.get('eliminated')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),character=a.get('character'),level=a.get('level',1),near224=a.get('near224',0),normSlow224=a.get('normSlow224',1),prideCount224=a.get('prideCount224',0),rescues=a.get('rescues',0),rescueProgress=a.get('rescueProgress',0),rescueNeed=a.get('rescueNeed',1.2),restraintTime225=a.get('restraintTime225'),restraintRunning225=a.get('restraintRunning225',False),energy=a.get('energy',1),extraJump=a.get('extraJump',1),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime','prideBoostTime','reviraSlowTime','prideEnemyTime')}) for i,a in r['actors'].items()]
     return dict(type='watch_state',crystals=r.get('crystals',[]),crystalBank=r.get('crystalBank',0),map=r['active_map'],tick=r['ticks'],elapsed=round(r['ticks']/60,3),limit=r['limit'],winner=r['winner'],actors=actors,shots=[dict(x=round(x['x'],1),y=round(x['y'],1)) for x in r['shots']],fx=r['fx'][:16],blockades=r['blockades'][:8],events=r['events'][:16])
 
 async def persist_replay(data):
@@ -1753,6 +1770,8 @@ async def handler(ws):
                     elif action=='random': room['random']=not room['random']; changed=True
                     elif action=='botdifficulty' and type(m.get('slot')) is int and m['slot'] in slots(room) and m['slot'] not in room['clients'] and m['slot'] not in room['reserved'] and type(m.get('difficulty')) is int and 0<=m['difficulty']<=3:
                         room.setdefault('bot_difficulties',{})[m['slot']]=m['difficulty'];changed=True
+                    elif action=='botlevel' and type(m.get('slot')) is int and m['slot'] in slots(room) and m['slot'] not in room['clients'] and m['slot'] not in room['reserved'] and type(m.get('level')) is int and 1<=m['level']<=10:
+                        room.setdefault('bot_levels225',{})[m['slot']]=m['level'];changed=True
                     elif action=='limit' and type(m.get('limit')) is int and m['limit'] in (30,45,60,90,120,180) and room['limit']!=m['limit']:
                         room['limit']=m['limit']; changed=True
                     elif action=='map' and isinstance(m.get('map'),str) and m['map'] in (*MAPS,'random') and room.get('map')!=m['map']:
@@ -1891,7 +1910,7 @@ def prepare_runtime221():
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.22.4 listening',flush=True)
+        print('TAG BATTLE v20.22.5 listening',flush=True)
         asyncio.create_task(db_init_loop())
         asyncio.create_task(replay_cleanup_loop211())
         await tick_loop()
