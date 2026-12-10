@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.22.1' # new room rules and live resume semantics
-RELEASE='20.22.1'
+VERSION='20.22.2' # new room rules and live resume semantics
+RELEASE='20.22.2'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -715,7 +715,13 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
         if before>45 and (distance((ox,oy),(a['x'],a['y']))<22 or after>before-8):
             fs=ai.setdefault('failed208',[]);fs.append((ox,oy,plan['move'],plan.get('jump208',False),plan['hold'],tick+240));del fs[:-16]
         plan['recorded209']=True
-    route=route_control209(a,target,ai,task,b,tick)
+    urgent=task=='escape' and distance(center(a),center(b))<155
+    flight=ai.get('route209',{}).get('phase')=='flight'
+    if urgent and not flight and tick%3==a.get('slot',0)%3 and prediction_budget221():
+        ai.pop('route209',None)
+        if plan and tick>=ai.get('urgentUntil2222',0):
+            plan=None;ai.pop('motion',None);ai['urgentUntil2222']=tick+9
+    route=None if urgent and not flight else route_control209(a,target,ai,task,b,tick)
     if route is not None:return route
     if plan and not changed and tick<plan['until']:
         return plan['move'],False,plan['hold']
@@ -769,8 +775,9 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
         hops=HOPS[goal][ct] if 0<=ct<len(PLATFORMS) and 0<=goal<len(PLATFORMS) else 999
         v=direct+min(8,hops)*32
         if task=='escape':
-            gap=distance(center(c),center(b));v-=min(320,gap)*.55
-            v+=max(0,115-gap)*5+max(0,85-min(c['x']-35,1065-c['x']))*.9
+            gap=distance(center(c),center(b));v-=min(360,gap)*.85
+            v+=max(0,150-gap)*6+max(0,85-min(c['x']-35,1065-c['x']))*1.2
+            if urgent:v-=direct*.65
             v+=sum(max(0,90-distance(center(c),center(q)))*.5 for q in others)
         elif task in ('rescue','crystal'):
             v+=max(0,155-distance(center(c),center(b)))*4
@@ -790,7 +797,11 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
             md=d
             if task!='escape' and d==sign(delta) and abs(c['y']-target['y'])<32 and d*(target['x']-c['x'])<3:md=0
             predict(c,md,j and n==0,h);BOT_STEPS221+=1
-            if a['kind']=='runner':risk=max(risk,max(0,80-distance(center(c),center(b)))*3)
+            if a['kind']=='runner' and n%4 in (0,3):
+                bx=clamp(b['x']+ai.get('oniVx2222',0)*DT*(n+1),35,1065)
+                by=clamp(b['y']+ai.get('oniVy2222',0)*DT*(n+1),120,680)
+                gap=min(distance(center(c),center(b)),math.hypot(c['x']-bx,c['y']-by))
+                risk=max(risk,max(0,100-gap)*5)
             if n in (11,23):
                 v=score(c)+risk+(23-n)*.5
                 if task=='rescue' and not detour and overlap(box(c),box(target)):v-=100
@@ -802,7 +813,7 @@ def cpu_motion205(a,target,ai,task,b,others,tick):
     if best is None:return (plan['move'],False,plan['hold']) if plan else (0,False,False)
     _,d,j,h=best
     # A route that advances nothing should be replanned rather than repeat a stale jump.
-    ai['motion']=dict(move=d,hold=h,until=tick+(30,24,21,18)[ai.get('difficulty',1)],jump208=j,origin208=(a['x'],a['y'],target['x'],target['y']))
+    ai['motion']=dict(move=d,hold=h,until=tick+(min(10,(30,24,21,18)[ai.get('difficulty',1)]) if urgent else (30,24,21,18)[ai.get('difficulty',1)]),jump208=j,origin208=(a['x'],a['y'],target['x'],target['y']))
     return d,j,h
 
 def bot_control(r,slot):
@@ -815,17 +826,24 @@ def bot_control(r,slot):
         if others:target=min(others,key=lambda q:distance(center(a),center(q))+min(8,route_hops209(a,target_support(q),target_support(a)))*105)
         task='hunt'
     else:
+        prev=ai.get('oniSample2222')
+        if prev and tick>prev[2] and b.get('tele',0)==prev[3]:
+            elapsed=(tick-prev[2])*DT
+            ai['oniVx2222']=.65*ai.get('oniVx2222',0)+.35*clamp((b['x']-prev[0])/elapsed,-500,500)
+            ai['oniVy2222']=.65*ai.get('oniVy2222',0)+.35*clamp((b['y']-prev[1])/elapsed,-650,650)
+        else:ai['oniVx2222']=ai['oniVy2222']=0
+        ai['oniSample2222']=(b['x'],b['y'],tick,b.get('tele',0))
         captives=[q for q in r['actors'].values() if q.get('caught') and not q.get('eliminated') and q.get('rescues',0)<1 and q['slot'] not in r.get('departed',set())]
-        if captives and threat>160:
-            eligible=[q for q in captives if distance(center(q),center(b))>max(125,distance(center(q),center(a))*.70+60)]
+        if captives and threat>190:
+            eligible=[q for q in captives if distance(center(q),center(b))>max(155,distance(center(q),center(a))*.80+65)]
             if eligible:
                 q=min(eligible,key=lambda q:distance(center(q),center(a)));target=q;task='rescue'
                 if overlap(box(a),box(q)):ai.pop('motion',None);ai['task']=('rescue',q['slot']);return 0,False,False
-        if target is None and r.get('crystalBank',0)<BALANCE['crystalCapacity'] and threat>185 and r.get('crystals'):
+        if target is None and r.get('crystalBank',0)<BALANCE['crystalCapacity'] and threat>(180 if k=='purple' else 205) and r.get('crystals'):
             blocked=ai.setdefault('crystalAvoid208',{});
             for key in list(blocked):
                 if tick>=blocked[key]:del blocked[key]
-            candidates=[c for c in r['crystals'] if (c['support'],round(c['x'])) not in blocked and c['support'] in ACTIVE_IDS and distance((c['x'],c['y']),center(b))>max(135,distance((c['x'],c['y']),center(a))*.85+65)]
+            candidates=[c for c in r['crystals'] if (c['support'],round(c['x'])) not in blocked and c['support'] in ACTIVE_IDS and distance((c['x'],c['y']),center(b))>max(150,distance((c['x'],c['y']),center(a))*.85+70)]
             if candidates:
                 c=min(candidates,key=lambda c:distance((c['x'],c['y']),center(a))+min(8,route_hops209(a,c['support'],target_support(a)))*120+sum(max(0,65-distance((c['x'],c['y']),center(q))) for q in others)-(160 if ai.get('crystalAttempt208',((None,None),))[0]==(c['support'],round(c['x'])) else 0))
                 key=(c['support'],round(c['x']));dist_now=distance((c['x'],c['y']),center(a));attempt=ai.get('crystalAttempt208')
@@ -836,7 +854,7 @@ def bot_control(r,slot):
                 if c is not None:target=dict(x=c['x'],y=PLATFORMS[c['support']][1],size=30,ground=True,ghost=0);task='crystal' 
     # Hysteresis: finish charging instead of restarting movement as soon as a threshold is crossed.
     safe_gap=distance(center(a),center(target)) if task=='hunt' and target else threat
-    safe=(safe_gap>310 if a['kind']=='oni' else safe_gap>245) and task not in ('rescue',)
+    safe=(safe_gap>310 if a['kind']=='oni' else safe_gap>300) and task not in ('rescue',)
     if k in ('cyan','green','yellow') and safe and a['ground'] and (a.get('energy',1)<(.48 if k!='yellow' else .62) or ai.get('charging')) and a.get('energy',1)<.96:
         ai['charging']=True;ai.pop('motion',None);ai.pop('route209',None);ai['task']=('charge',fr);return 0,False,False
     ai['charging']=False
@@ -844,22 +862,27 @@ def bot_control(r,slot):
         goal=ai.get('escape');prev=ai.get('escapePos')
         stuck=prev is not None and tick>=ai.get('escapeCheck',0) and distance(prev,(a['x'],a['y']))<22
         if tick>=ai.get('escapeCheck',0):ai['escapePos']=(a['x'],a['y']);ai['escapeCheck']=tick+45
-        if goal is None or goal[0] not in ACTIVE_IDS or (tick>=ai.get('until',0) and not ai.get('route209')) or (stuck and not ai.get('route209')) or (fr==goal[0] and abs(a['x']-goal[1])<25):
-            origin=fr if fr>=0 else target_support(a);candidates=[]
+        if goal is None or goal[0] not in ACTIVE_IDS or (tick>=ai.get('until',0) and (not ai.get('route209') or ai['route209']['phase']!='flight')) or (stuck and not ai.get('route209')) or (fr==goal[0] and abs(a['x']-goal[1])<25):
+            origin=fr if fr>=0 else target_support(a);candidates=[];enemy_origin=target_support(b)
+            graph=CPU_ROUTES209[ACTIVE_MAP][k];bh=CPU_HOPS209[ACTIVE_MAP][b.get('character','blue')]
+            av=max(120,240*speed_multiplier2221(a));bv=max(120,240*speed_multiplier2221(b))
             for i in ACTIVE_IDS:
                 if route_hops209(a,i,origin)>=999 and HOPS[i][origin]>=999:continue
                 l,y,w,h=PLATFORMS[i]
+                ah=min(HOPS[i][origin],route_hops209(a,i,origin));eh=min(HOPS[i][enemy_origin],bh[i][enemy_origin])
+                exits=len({e[0] for e in graph[i] if e[0] in ACTIVE_IDS})
                 for x in (l+min(40,w/2),l+w/2,l+w-min(40,w/2)):
                     x=clamp(x,35,1065);gap=abs(x-b['x'])+1.15*abs(y-b['y'])
-                    cost=min(HOPS[i][origin],route_hops209(a,i,origin))*[125,95,75,55][level]+abs(x-a['x'])*.16
+                    advantage=clamp(abs(x-b['x'])/bv+min(8,eh)*.55-abs(x-a['x'])/av-min(8,ah)*.65,-3,3)
+                    cost=ah*[125,95,75,55][level]+abs(x-a['x'])*.16
                     if i==origin and fr==support(b) and min(a['x'],x)<b['x']<max(a['x'],x):cost+=280
                     if i!=origin and threat<260 and y<a['y']:cost-=35
                     crowd=sum(max(0,155-distance((x,y-15),center(q)))*1.7 for q in others)
                     repeat=110 if stuck and goal and i==goal[0] and abs(x-goal[1])<80 else 0
                     edge=max(0,115-min(x-35,1065-x))*1.6
-                    candidates.append((min(gap,510)-cost-crowd-repeat-edge,i,x))
+                    candidates.append((min(gap,510)-cost-crowd-repeat-edge+advantage*90+min(3,exits)*20,i,x))
             if candidates:
-                _,i,x=max(candidates);goal=(i,x);ai['escape']=goal;ai['until']=tick+150
+                _,i,x=max(candidates);goal=(i,x);ai['escape']=goal;ai['until']=tick+([100,85,65,55][level] if threat<300 else 120)
         if goal and goal[0] in ACTIVE_IDS:target=dict(x=goal[1],y=PLATFORMS[goal[0]][1],size=30,ground=True,ghost=0)
     if target is None:return 0,False,False
     return cpu_motion205(a,target,ai,task,b,others,tick)
@@ -1798,7 +1821,7 @@ def prepare_runtime221():
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.22.1 listening',flush=True)
+        print('TAG BATTLE v20.22.2 listening',flush=True)
         asyncio.create_task(db_init_loop())
         asyncio.create_task(replay_cleanup_loop211())
         await tick_loop()

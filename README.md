@@ -1,9 +1,9 @@
-# TAG BATTLE v20.22.1
+# TAG BATTLE v20.22.2
 
 - Lv1: Norm speed ×1.05; Floater duration ×1.2, recharge time ×0.8; Klet wall duration ×1.3; Sprin max/min ×1.1/0.8 (0.72–1.705), energy change rate ×1.2; Bouncer unchanged. Pride base 0.8, crystal pickup gives 1.4 for 5s, refreshes timer without stacking, old level bonus +0.003/level retained, terrain/status immunity retained. Oni cannot collect crystals under existing rules. Revira Oni capture sets 7s self-speed factor 0.65, refreshes on each capture; teammate rescue remains 4.2s (1.2+3).
 - Shared crystal stock max 20, world cap 4, 10 per revival; simultaneous revivals supported if a runner remains active. Existing all-caught loss condition retained. Revive on safe ground at y=680 farthest from current Oni, avoid active actor overlap, retain 2s grace. HUD shows /20; timers displayed as small gauges. Practice uses same movement parameters; does not implement crystal collection or actual capture/rescue.
-- Regenerated offline CPU routes; existing 2ms soft planning budget retained. Tests: v2221 balance, v221 fast prediction 42000 steps and routes 34/35, live network, Chromium 1280x800/844x390, simulator 210 matches; v218 rating test see execution log. Production and physical mobile devices not tested. No account schema changes. Update both Render and Cloudflare, protocol 19, exact version 20.22.1.
-- balance_baseline: old v20.21 reference; balance_results: v20.22.1 level-1 runs.
+- Regenerated offline CPU routes; existing 2ms soft planning budget retained. Tests: v2221 balance, v221 fast prediction 42000 steps and routes 34/35, live network, Chromium 1280x800/844x390, simulator 210 matches; v218 rating test see execution log. Production and physical mobile devices not tested. No account schema changes. Update both Render and Cloudflare, protocol 19, exact version 20.22.2.
+- balance_baseline: old v20.21 reference; balance_results: v20.22.2 level-1 runs.
 
 # TAG BATTLE v20.18 server
 
