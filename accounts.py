@@ -2,6 +2,7 @@
 import os, time, json, hashlib, secrets, re, hmac, unicodedata, zlib, base64
 
 PRICES={f'skin_{r}_{k}':(r,p) for r,ks in [('runner',('border','racing','twilight','galaxy')),('oni',('border','racing','sunset','nova'))] for k,p in zip(ks,(800,1200,2000,5000))}
+PRICES.update({f'skin_{r}_{k}':(r,p) for r in ('runner','oni') for k,p in [('whiteeye',500),('shineeye',1000),('jewel',2000)]})
 DEFAULT={'runner':'nige','oni':'oni'}
 SCHEMA=(
 '''CREATE TABLE IF NOT EXISTS tb_accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL, password TEXT NOT NULL, recovery TEXT NOT NULL, coins BIGINT NOT NULL CHECK(coins>=0), owned TEXT NOT NULL, equipped TEXT NOT NULL)''',
