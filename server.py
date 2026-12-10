@@ -4,8 +4,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.21' # new room rules and live resume semantics
-RELEASE='20.21'
+VERSION='20.22.1' # new room rules and live resume semantics
+RELEASE='20.22.1'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
@@ -275,6 +275,12 @@ BALANCE = {
     'blastStun': 2,
     'wallHeight': 150,
     'wallLife': 5,
+    'normSpeed': 1.05, 'floaterDuration': 1.2, 'floaterRecharge': 0.8, 'kletDuration': 1.3,
+    'sprinMax': 1.1, 'sprinMin': 0.8, 'sprinGauge': 1.2,
+    'prideNormal': 0.8, 'prideBoost': 1.4, 'prideTime': 5,
+    'reviraSlow': 0.65, 'reviraTime': 7, 'reviraRescueExtra': 3,
+    'crystalMax': 4, 'crystalCapacity': 20, 'crystalReviveCost': 10,
+
     # Result scoring (whole completed seconds and distance units).
     'scoreSurvive': 1, 'scoreEscape': 200, 'scoreDistanceUnit': 100,
     'scoreVictory1': 200, 'scoreVictory2': 100, 'scoreVictory3': 50,
@@ -359,16 +365,24 @@ def safe(a):
     a['x'],a['y']=best[1:]; a['ground']=a['vy']>=0 and any(abs(t-a['y'])<.01 and a['x']+h>l and a['x']-h<l+w for l,t,w,k in TOPS)
     if a['ground'] or a['y']!=y: a['vy']=0
 
-def class_speed(a,d):
+def speed_multiplier2221(a):
     k=a.get('character','blue');lv=a.get('level',1);g=a.get('energy',1.)
     if k=='yellow':
-        g=clamp(g+DT*((.55+.02*(lv-1)) if not d and a['ground'] else -.18 if d else 0),0,1);a['energy']=g
-        return .90+.65*g
-    if k=='blue':return 1+.003*(lv-1)
-    if k=='purple':return .95+.003*(lv-1)
+        low=.90*BALANCE['sprinMin'];high=1.55*BALANCE['sprinMax'];return low+(high-low)*g
+    if k=='blue':return (1+.003*(lv-1))*BALANCE['normSpeed']
+    if k=='purple':return (BALANCE['prideBoost'] if a.get('prideBoostTime',0)>1e-8 else BALANCE['prideNormal'])+.003*(lv-1)
     if k=='orange':return .96
-    if k=='pink':return .95
+    if k=='pink':return .95*(BALANCE['reviraSlow'] if a.get('reviraSlowTime',0)>1e-8 else 1)
     return 1
+
+def class_speed(a,d):
+    if a.get('character')=='yellow':
+        lv=a.get('level',1);g=a.get('energy',1.)
+        a['energy']=clamp(g+DT*BALANCE['sprinGauge']*((.55+.02*(lv-1)) if not d and a['ground'] else -.18 if d else 0),0,1)
+    mult=speed_multiplier2221(a)
+    for timer in ('prideBoostTime','reviraSlowTime'):
+        if a.get(timer,0)>0:a[timer]=max(0.,a[timer]-DT)
+    return mult
 def class_wall(a):
     h=a['size']/2
     return a['x']<=20+h+.5 or a['x']>=1080-h-.5 or any(a['y']-a['size']<t+k and a['y']>t and min(abs(a['x']+h-l),abs(a['x']-h-l-w))<1 for l,t,w,k in solid_walls(a))
@@ -378,7 +392,7 @@ def physics(a, direction, jump, hold=False):
     special=k in ('cyan','green') and (hold or jump)
     if a['ground']:
         if k in ('cyan','green') and not special:
-            a['energy']=min(1.,a.get('energy',1.)+DT/3.0)
+            a['energy']=min(1.,a.get('energy',1.)+DT/(3.0*(BALANCE['floaterRecharge'] if k=='cyan' else 1)))
         if k=='orange':a['extraJump']=1
     mult=class_speed(a,direction)
     # Purple ignores external status modifiers; capture/rescue protection is a rule, not a status.
@@ -432,7 +446,7 @@ def physics(a, direction, jump, hold=False):
     if (a['x']==margin and a['knock']<0) or (a['x']==1100-margin and a['knock']>0): a['knock']=a['knockTime']=a['slide']=0
     if a.get('anchorPull') and (abs(a['x']-a['anchorEnd'])<1e-6 or abs(a['x']-oldx-travel)>1e-6): a['anchorPull']=0; a['anchorShow']=min(a['anchorShow'],.12)
     if special and a.get('energy',1)>0 and (a.get('character')=='cyan' or class_wall(a)):
-        a['energy']=max(0,a.get('energy',1)-DT/(1.8+.08*(lv-1)));a['vy']=(-185 if a.get('character')=='cyan' else -220)-1350*DT
+        a['energy']=max(0,a.get('energy',1)-DT/((1.8+.08*(lv-1))*(BALANCE['floaterDuration'] if a.get('character')=='cyan' else BALANCE['kletDuration'])));a['vy']=(-185 if a.get('character')=='cyan' else -220)-1350*DT
     old=a['y']; a['vy']=min(900,a['vy']+1350*(BALANCE['shrinkGravity'] if a['kind']=='runner' and a['size']<30 else 1)*DT); a['y']+=a['vy']*DT; a['ground']=False
     def vertical_metric(p):
         l,t,w,k=p
@@ -459,7 +473,7 @@ def prediction_physics221(a):
 def fast_prediction221(a,d,jump,hold=False):
     k=a.get('character','blue');lv=a.get('level',1);special=k in ('cyan','green') and (hold or jump)
     if a['ground']:
-        if k in ('cyan','green') and not special:a['energy']=min(1.,a.get('energy',1.)+DT/3)
+        if k in ('cyan','green') and not special:a['energy']=min(1.,a.get('energy',1.)+DT/(3.0*(BALANCE['floaterRecharge'] if k=='cyan' else 1)))
         if k=='orange':a['extraJump']=1
     mult=class_speed(a,d)
     if d:a['face']=d
@@ -479,7 +493,7 @@ def fast_prediction221(a,d,jump,hold=False):
     x=clamp(x,35,1065);a['x']=x
     if (x==35 and a['slide']<0) or (x==1065 and a['slide']>0):a['slide']=0
     if special and a.get('energy',1)>0 and (k=='cyan' or class_wall(a)):
-        a['energy']=max(0,a.get('energy',1)-DT/(1.8+.08*(lv-1)));a['vy']=(-185 if k=='cyan' else -220)-1350*DT
+        a['energy']=max(0,a.get('energy',1)-DT/((1.8+.08*(lv-1))*(BALANCE['floaterDuration'] if k=='cyan' else BALANCE['kletDuration'])));a['vy']=(-185 if k=='cyan' else -220)-1350*DT
     old=y;vy=min(900,a['vy']+1350*DT);y+=vy*DT;ground=False
     for l,t,w,h in TOPS if vy>=0 else BOTTOMS:
         if not (x+15>l and x-15<l+w):continue
@@ -573,7 +587,7 @@ def clone_control(r):
         if a.get('character')!='purple' and not mushroom_pass(a) and support(a) in RULES.get(ACTIVE_MAP,{}).get('ice',[]):
             v=a.get('slide',0)
             return 0 if abs(dx)<6 and abs(v)<40 else sign(dx-v*.12)
-        return sign(dx) if abs(dx)>max(2.1, 240*(.9+.65*a.get('energy',1) if a.get('character')=='yellow' else 1)*DT/2+.01) else 0
+        return sign(dx) if abs(dx)>max(2.1, 240*speed_multiplier2221(a)*DT/2+.01) else 0
     if nav and nav['phase']=='travel':
         e=nav['edge']
         if (nav['t']>0 and a['ground'] and (nav['left'] or fr!=nav['from'])) or nav['t']>e[6]+18:
@@ -593,7 +607,7 @@ def clone_control(r):
             if b is not None:
                 if abs(a['y']-b['y'])<55 and min(a['x'],e[1])-30<b['x']<max(a['x'],e[1])+30:risk+=4
                 risk+=max(0,140-distance((e[5],t),center(b)))/45
-            speed=240*(.9+.65*a.get('energy',1) if a.get('character')=='yellow' else 1)
+            speed=240*speed_multiplier2221(a)
             reach=max(0,abs(e[5]-e[1])-speed*DT*(e[6]+5))/30
             return abs(e[1]-a['x'])/240+e[6]/60+abs(e[5]-(target['x'] if e[0]==goal else clamp(target['x'],l,l+w)))/440+(4 if ai.get('bad')==(fr,e) else 0)+risk+reach+(ai['rng'].uniform(0,.08) if 'rng' in ai else 0)
         nav=ai['nav']=dict(edge=min(options,key=cost),phase='approach',**{'from':fr},goal=goal,t=0,left=False)
@@ -807,7 +821,7 @@ def bot_control(r,slot):
             if eligible:
                 q=min(eligible,key=lambda q:distance(center(q),center(a)));target=q;task='rescue'
                 if overlap(box(a),box(q)):ai.pop('motion',None);ai['task']=('rescue',q['slot']);return 0,False,False
-        if target is None and r.get('crystalBank',0)<10 and threat>185 and r.get('crystals'):
+        if target is None and r.get('crystalBank',0)<BALANCE['crystalCapacity'] and threat>185 and r.get('crystals'):
             blocked=ai.setdefault('crystalAvoid208',{});
             for key in list(blocked):
                 if tick>=blocked[key]:del blocked[key]
@@ -1045,7 +1059,7 @@ def spawn_crystals204(r):
     rule=RULES.get(ACTIVE_MAP,{})
     ids=[i for i in ACTIVE_IDS if i not in rule.get('moving',{}) and i not in rule.get('blink',{}) and PLATFORMS[i][2]>=45]
     for _ in range(80):
-        if len(crystals)>=3 or not ids:break
+        if len(crystals)>=BALANCE['crystalMax'] or not ids:break
         i=random.choice(ids);l,t,w,h=PLATFORMS[i]
         x=random.uniform(max(35,l+18),min(1065,l+w-18));y=t-19
         if any(distance((x,y),center(a))<65 for a in r['actors'].values() if not a.get('caught')):continue
@@ -1053,34 +1067,49 @@ def spawn_crystals204(r):
         if embedded_in_stage(dict(player(x,'runner'),x=x,y=t,size=30)):continue
         crystals.append(dict(x=round(x,1),y=round(y,1),support=i))
 
+def revival_ground2221(r,a):
+    y=MAPS[ACTIVE_MAP][0][1];h=a['size']/2;lo=20+h;hi=1080-h
+    occupied=[box(q) for q in r['actors'].values() if q is not a and not q.get('caught')]
+    walls=[(l,t,l+w,t+height) for l,t,w,height in solid_walls(a)]
+    blocks=[(l-h,rr+h) for l,t,rr,bb in occupied+walls if y-a['size']<bb and y>t]
+    candidates={lo,hi}
+    for l,rr in blocks:candidates.update((clamp(l,lo,hi),clamp(rr,lo,hi)))
+    valid=[x for x in candidates if not any(l+1e-8<x<rr-1e-8 for l,rr in blocks)]
+    if not valid:return None
+    oni=r['b'];x=max(valid,key=lambda x:((x-oni['x'])**2+(y-h-(oni['y']-oni['size']/2))**2,-x))
+    return x,y
+
 def restore204(r,a,helper=None,revival=False):
+    if revival:
+        pos=revival_ground2221(r,a)
+        if pos is None:return False
     a.update(caught=False,eliminated=False,rescues=1,rescueProgress=0.,tagGrace=2.,vy=0.,energy=1.,extraJump=1)
     a['tele']+=1
     if revival:
-        # Reappear at a safe grounded location near an active teammate, away from the Oni.
-        allies=[q for q in alive(r) if q is not a]
-        if allies:
-            ally=max(allies,key=lambda q:distance(center(q),center(r['b'])))
-            a.update(x=ally['x']+(45 if ally['x']<550 else -45),y=ally['y'],ground=False)
-        safe(a)
+        a.update(x=pos[0],y=pos[1],ground=True,slide=0.,knock=0.,knockTime=0.,prideBoostTime=0.)
     r['stats'][a['slot']]['caughtAt']=None
     if helper is not None and helper is not a:
         v=r['stats'][helper['slot']];v['rescues']=v.get('rescues',0)+1
     r['inputs'][a['slot']].update(move=0,jump=False,hold=False,skill=False,ult=False)
     event(r,'return');fx(r,*center(a),48,'#66d8a0')
+    return True
 
 def crystals204(r):
     crystals=r.setdefault('crystals',[]);r.setdefault('crystalBank',0)
-    if r['crystalBank']<10:
+    if r['crystalBank']<BALANCE['crystalCapacity']:
         for c in crystals[:]:
-            if r['crystalBank']>=10:break
+            if r['crystalBank']>=BALANCE['crystalCapacity']:break
             q=next((a for a in alive(r) if a['slot'] not in r.get('departed',set()) and not embedded_in_stage(a) and point_rect_dist(c['x'],c['y'],box(a))<11),None)
             if q is not None:
                 crystals.remove(c);r['crystalBank']+=1;event(r,'crystal');fx(r,c['x'],c['y'],24,'#8cecff')
+                if q.get('character')=='purple':q['prideBoostTime']=BALANCE['prideTime']
     stack=r.setdefault('eliminatedOrder',[])
     while stack and (not r['actors'][stack[-1]].get('eliminated') or stack[-1] in r.get('departed',set())):stack.pop()
-    if r['crystalBank']>=10 and stack and alive(r):
-        a=r['actors'][stack.pop()];r['crystalBank']-=10;restore204(r,a,revival=True)
+    while r['crystalBank']>=BALANCE['crystalReviveCost'] and stack and alive(r):
+        slot=stack[-1]
+        if not restore204(r,r['actors'][slot],revival=True):break
+        stack.pop();r['crystalBank']-=BALANCE['crystalReviveCost']
+        while stack and (not r['actors'][stack[-1]].get('eliminated') or stack[-1] in r.get('departed',set())):stack.pop()
     if r['ticks']%60==0:spawn_crystals204(r)
 
 def update_effects(r):
@@ -1144,8 +1173,10 @@ def update_effects(r):
     new_effects(r)
     for a in runners:
         if can_tag(a,b) and not shield_contact(r,a,b):
-            a['caught']=True; a['tele']+=1; a['rescueNeed']=4.2 if b.get('character')=='pink' else 1.2; a['eliminated']=bool(a.get('rescues',0));
+            a['caught']=True; a['tele']+=1; a['rescueNeed']=1.2+(BALANCE['reviraRescueExtra'] if b.get('character')=='pink' else 0); a['eliminated']=bool(a.get('rescues',0));
             if a['eliminated']:r.setdefault('eliminatedOrder',[]).append(a['slot'])
+            if b.get('character')=='pink':b['reviraSlowTime']=BALANCE['reviraTime']
+            a['prideBoostTime']=0.
             a['rescueProgress']=0.;a['ghost']=0; event(r,'tag'); r['fx'].append(dict(kind='capture',x=center(a)[0],y=center(a)[1],r=64,t=.65,color=RED));
             if a['slot'] in r.get('stats',{}): r['stats'][a['slot']]['caughtAt']=r['ticks']/60
         elif r['clone'] and can_tag(a,r['clone']):
@@ -1426,7 +1457,7 @@ def remove_room(r,reason):
 # ---------------------------------------------------------------------------
 WATCHERS={}
 def watch_frame(r):
-    actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),eliminated=bool(a.get('eliminated')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),character=a.get('character'),rescues=a.get('rescues',0),rescueProgress=a.get('rescueProgress',0),rescueNeed=a.get('rescueNeed',1.2),energy=a.get('energy',1),extraJump=a.get('extraJump',1),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime')}) for i,a in r['actors'].items()]
+    actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),eliminated=bool(a.get('eliminated')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),character=a.get('character'),rescues=a.get('rescues',0),rescueProgress=a.get('rescueProgress',0),rescueNeed=a.get('rescueNeed',1.2),energy=a.get('energy',1),extraJump=a.get('extraJump',1),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime','prideBoostTime','reviraSlowTime')}) for i,a in r['actors'].items()]
     return dict(type='watch_state',crystals=r.get('crystals',[]),crystalBank=r.get('crystalBank',0),map=r['active_map'],tick=r['ticks'],elapsed=round(r['ticks']/60,3),limit=r['limit'],winner=r['winner'],actors=actors,shots=[dict(x=round(x['x'],1),y=round(x['y'],1)) for x in r['shots']],fx=r['fx'][:16],blockades=r['blockades'][:8],events=r['events'][:16])
 
 async def persist_replay(data):
@@ -1767,7 +1798,7 @@ def prepare_runtime221():
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.21 listening',flush=True)
+        print('TAG BATTLE v20.22.1 listening',flush=True)
         asyncio.create_task(db_init_loop())
         asyncio.create_task(replay_cleanup_loop211())
         await tick_loop()
