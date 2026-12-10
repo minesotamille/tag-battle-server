@@ -159,6 +159,7 @@ def change_class(c,uid,m):
     elif action=='character_upgrade':
         if k not in d['owned']:raise AccountError('character')
         v=d['owned'][k];lv=v['level']
+        if m.get('expected_level',lv)!=lv:raise AccountError('xp')
         if lv>=10 or v['xp']<lv*100:raise AccountError('xp')
         cost=LEVEL_COST[lv-1];v['xp']-=lv*100;v['level']+=1
     if p['coins']<cost:raise AccountError('coins')
