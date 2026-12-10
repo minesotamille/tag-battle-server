@@ -14,3 +14,5 @@ Deploy all server files together to the existing Render service, including cpu_r
 20.15: client palette and purchase confirmation; optional expected level validation for upgrades. No database migration.
 
 v20.20: optional diagnostic data in existing ping/pong when `diag: true`; tick timings are global rolling samples, queue and skipped counts are per connection/round. No database migration required. Update the client and server together.
+
+v20.21: optimized online bot prediction, per-tick shared 2 ms soft budget, cached geometry and phase graphs, and startup-only gc.freeze() before accepting clients. Keep the normal cyclic GC enabled for subsequent objects. Deploy with `python server.py` (existing Render start command). Extended optional ping diagnostics. Exact client/server version 20.21, protocol 19, no schema changes. Update both client and server.
