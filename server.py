@@ -5,7 +5,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
 VERSION='20.15' # new room rules and live resume semantics
-RELEASE='20.15'
+RELEASE='20.17'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque

@@ -11,9 +11,10 @@ PRICES.update({f'skin_{r}_{k}':(r,p) for r in ('runner','oni') for k,(_,p) in SP
 def skin_suffix(s):return s.split('_',2)[-1] if isinstance(s,str) and s in PRICES else ''
 def skin_pair(s,r):
     k=skin_suffix(s)
+    if k=='sunset':k='twilight'
     v=f'skin_{r}_{k}'
     return v if v in PRICES else DEFAULT[r]
-def skin_owned(p,s):return s in DEFAULT.values() or skin_suffix(s) in COMMON_SKINS or any(skin_pair(s,r) in p['owned'] for r in DEFAULT)
+def skin_owned(p,s):return s in DEFAULT.values() or skin_suffix(s) in COMMON_SKINS or any(skin_pair(old,'runner')==skin_pair(s,'runner') for old in p['owned'])
 def skin_allowed(p,s,k):
     return isinstance(s,str) and (s in DEFAULT.values() or s in PRICES) and skin_owned(p,s) and (skin_suffix(s) not in SPECIAL_SKINS or SPECIAL_SKINS[skin_suffix(s)][0]==k)
 def paired_skins(s):return {r:skin_pair(s,r) for r in DEFAULT}
@@ -168,7 +169,9 @@ def change_class(c,uid,m):
 def get_profile(c,uid,lock=False):
     row=c.execute('SELECT id,name,coins,owned,equipped FROM tb_accounts WHERE id=%s'+(' FOR UPDATE' if lock else ''),(uid,)).fetchone()
     if not row: raise AccountError('auth_required')
-    p=profile(row); icon=c.execute('SELECT icon FROM tb_profiles WHERE account_id=%s',(uid,)).fetchone(); p['icon']=icon[0] if icon else 'nige'; p['characters']=class_data(c,uid)
+    p=profile(row);
+    if any(skin_suffix(s)=='sunset' for s in p['owned']) and 'skin_runner_twilight' not in p['owned']:p['owned'].append('skin_runner_twilight')
+    icon=c.execute('SELECT icon FROM tb_profiles WHERE account_id=%s',(uid,)).fetchone(); p['icon']=icon[0] if icon else 'nige'; p['characters']=class_data(c,uid)
     for k,v in p['characters']['owned'].items():
         old=v.get('skins',p['equipped'])
         # Keep the previously equipped runner design; if default, preserve the oni design instead.
