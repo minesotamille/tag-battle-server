@@ -4,12 +4,30 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.19' # new room rules and live resume semantics
-RELEASE='20.19'
+VERSION='20.20' # new room rules and live resume semantics
+RELEASE='20.20'
 PROTOCOL=19
 import accounts, social
 from collections import defaultdict, deque
 DB_READY=False
+# Actual global event-loop simulation work, not an estimate of network latency.
+TICK_METRICS220=deque(maxlen=120)
+
+def diagnostics220(room,slot,ws,now):
+    samples=[x for x in TICK_METRICS220 if now-x[0]<=3]
+    if len(samples)>1:
+        span=samples[-1][0]-samples[0][0]
+        hz=(len(samples)-1)/span if span>0 else 0
+        costs=sorted(x[1] for x in samples)
+        work=round(sum(costs)/len(costs),2)
+        p95=round(costs[math.ceil(len(costs)*.95)-1],2)
+        late=round(max(x[2] for x in samples),2)
+    else: hz=work=p95=late=None
+    transport=getattr(ws,'transport',None)
+    return dict(tickHz=round(hz,1) if hz is not None else None,workMs=work,p95Ms=p95,lateMs=late,
+                queueBytes=transport.get_write_buffer_size() if transport else 0,
+                skipped=(room or {}).get('skipped220',{}).get(slot,0))
+
 DB_LIMIT=asyncio.Semaphore(4)
 AUTH_LIMITS={}
 SOCIAL_LIMITS={}
@@ -546,7 +564,7 @@ def route_control209(a,target,ai,task,b,tick):
         p=None
     if not p:
         # First action chosen from a multi-platform route; temporarily banned launches are excluded.
-        if tick%3!=a.get('slot',0)%3:return None
+        if tick%3!=a.get('slot',0)%3 or time.monotonic()>=CPU_PLAN_DEADLINE:return None
         options=[e for e in graph[fr] if e[0] in ACTIVE_IDS and hops[e[0]]<999 and key(e,fr) not in bad]
         if not options:return None
         progress=[e for e in options if hops[e[0]]<hops[fr]]
@@ -562,6 +580,7 @@ def route_control209(a,target,ai,task,b,tick):
     if abs(dx)>(9 if ice else 3):return sign(dx-slide*.12 if ice else dx),False,False
     # Current position, class level, energy and velocity may differ from the offline route.
     # A single bounded check prevents committing an invalid launch.
+    if time.monotonic()>=CPU_PLAN_DEADLINE:return 0,False,False
     c=dict(a);left=False;land=-1
     for n in range(1,min(165,e[7]+24)+1):
         physics(c,*route_input209(e,n))
@@ -1112,7 +1131,8 @@ def send_state(r):
         pending=transport.get_write_buffer_size() if transport else 0
         if pending>262144:
             asyncio.create_task(ws.close(1013,'Connection congested'));continue
-        if pending>16384 and not r['winner'] and not r['events']:continue
+        if pending>8192 and not r['winner'] and not r['events']:
+            counts=r.setdefault('skipped220',{});counts[slot]=counts.get(slot,0)+1;continue
         broadcast([ws],pack(compact_state219(state(r,slot))))
     r['events']=[]
 def new_input(): return dict(move=0,jump=False,hold=False,skill=False,ult=False,last=time.monotonic(),seq=0,ack=0)
@@ -1213,7 +1233,7 @@ def begin(r,rematch=False):
     r['replay_participants211']=[dict(slot=i,name=('CPU '+str(i+1) if a.get('bot') else r.get('player_names',{}).get(i,player_name('',i))),kind=a['kind'],skin=a['skin'],character=a['character']) for i,a in sorted(actors.items())]
     names={i:[CHOICES[k][r['loadouts'][i][k]] for k in range(4)] for i in actors}
     r.update(botAI={i:{'rng':random.Random(rng.getrandbits(64)),'bias':rng.uniform(-.18,.18),'skill_phase':rng.randrange(180)} for i in actors if actors[i]['bot']},actors=actors,oni_slot=oni,a=actors[runners[0]],b=actors[oni],inputs={i:new_input() for i in actors},start=time.monotonic()+2,phase='playing',ticks=0,winner=None,votes=set(),ready=set(),round=r['round']+1,ability_names=names,cooldowns={i:[3,5,0 if names[i][2]=='Mine' else 3,5] for i in actors},shots=[],mines=[],mineCDMax=5,fx=[],clone=None,cloneTime=0,cloneAI={},recall=None,blast=None,events=[],entitySeq=0,blockades=[],mushroom=None,anchorTarget=None)
-    r.update(crystals=[],crystalBank=0,eliminatedOrder=[]);spawn_crystals204(r)
+    r.update(crystals=[],crystalBank=0,eliminatedOrder=[],skipped220={});spawn_crystals204(r)
     r['stats']={i:dict(skill=0,ult=0,distance=0,caughtAt=None,nearTicks=0) for i in actors}
     for slot,ws in r['clients'].items(): broadcast([ws],pack(dict(type='start',code=r['code'],role=r['roles'][slot],mode=r.get('mode','room'),state=state(r,slot))))
 # Connection lifecycle. A dropped match returns to the same lobby, not to a new room.
@@ -1369,7 +1389,9 @@ async def handler(ws):
             if not isinstance(m,dict): continue
             typ=m.get('type')
             if typ=='ping':
-                await send(ws,dict(type='pong',id=m.get('id'))); continue
+                reply=dict(type='pong',id=m.get('id'))
+                if m.get('diag') is True:reply['diag']=diagnostics220(room,slot,ws,now)
+                await send(ws,reply); continue
             if typ in ('create','join','resume','match','party_join'):
                 if m.get('protocol')!=PROTOCOL or m.get('version')!=VERSION:
                     await send(ws,dict(type='error',reason='version',version=VERSION)); await ws.close(1008,'Version mismatch'); break
@@ -1612,6 +1634,7 @@ async def tick_loop():
             # Send capture events immediately, rather than waiting for the next 30 Hz snapshot.
             if r['ticks']%2==0 or r['winner'] or 'tag' in r['events']: send_state(r)
         CPU_PLAN_DEADLINE=float('inf')
+        TICK_METRICS220.append((now,(time.monotonic()-now)*1000,max(0,(now-next_tick)*1000)))
         next_tick+=DT
         if next_tick<time.monotonic()-.1: next_tick=time.monotonic()
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
@@ -1628,7 +1651,7 @@ async def replay_cleanup_loop211():
 
 async def main():
     async with serve(handler,'0.0.0.0',int(os.getenv('PORT','8765')),process_request=health,max_size=8192,max_queue=16,ping_interval=15,ping_timeout=15):
-        print('TAG BATTLE v20.19 listening',flush=True)
+        print('TAG BATTLE v20.20 listening',flush=True)
         asyncio.create_task(db_init_loop())
         asyncio.create_task(replay_cleanup_loop211())
         await tick_loop()

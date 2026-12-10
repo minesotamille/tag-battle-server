@@ -12,3 +12,5 @@ Deploy all server files together to the existing Render service, including cpu_r
 20.14: exclusive per-character cosmetic shop; role-shared entitlement, paired role-specific sprites, free common cosmetics in character selection. Existing ownership and balances retained. No manual schema migration. Prior equipped role-specific selections normalize to the runner non-default skin first, otherwise the oni non-default skin.
 
 20.15: client palette and purchase confirmation; optional expected level validation for upgrades. No database migration.
+
+v20.20: optional diagnostic data in existing ping/pong when `diag: true`; tick timings are global rolling samples, queue and skipped counts are per connection/round. No database migration required. Update the client and server together.
