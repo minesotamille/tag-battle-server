@@ -4,7 +4,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.22.5' # new room rules and live resume semantics
+VERSION='20.22.6' # new room rules and live resume semantics
 RELEASE='20.22.5'
 PROTOCOL=19
 import accounts, social
@@ -280,7 +280,7 @@ BALANCE = {
     'sprinMax': 1.1, 'sprinMin': 0.8, 'sprinGauge': 1.5,
     'prideNormal': 0.8, 'prideBoost': 1.4, 'prideTime': 5, 'prideEnemySlow': 0.7, 'prideEnemyTime': 2,
     'reviraSlow': 0.65, 'reviraTime': 7, 'reviraRescueExtra': 3,
-    'crystalMax': 4, 'crystalCapacity': 20, 'crystalReviveCost': 20,
+    'crystalMax': 4, 'crystalCapacity': 25, 'crystalReviveCost': 25,
 
     # Result scoring (whole completed seconds and distance units).
     'scoreSurvive': 1, 'scoreEscape': 200, 'scoreDistanceUnit': 100,
@@ -413,10 +413,16 @@ def class_speed(a,d):
 def class_wall(a):
     h=a['size']/2
     return a['x']<=20+h+.5 or a['x']>=1080-h-.5 or any(a['y']-a['size']<t+k and a['y']>t and min(abs(a['x']+h-l),abs(a['x']-h-l-w))<1 for l,t,w,k in solid_walls(a))
+def wall_toward226(a,d):
+    if not d:return False
+    h=a['size']/2
+    if (d<0 and a['x']<=20+h+.5) or (d>0 and a['x']>=1080-h-.5):return True
+    return any(a['y']-a['size']<t+k and a['y']>t and (abs(a['x']+h-l)<1 if d>0 else abs(a['x']-h-l-w)<1) for l,t,w,k in solid_walls(a))
+
 def physics(a, direction, jump, hold=False):
     k=a.get('character','blue');lv=a.get('level',1)
     if a.get('caught'):return
-    special=k in ('cyan','green') and (hold or jump)
+    special=(k=='cyan' and (hold or jump)) or (k=='green' and (wall_toward226(a,direction) or ((hold or jump) and not direction)))
     if a['ground']:
         if k in ('cyan','green') and not special:
             a['energy']=min(1.,a.get('energy',1.)+DT/(grow(a,2.4,2.0) if k=='cyan' else 3.0))
@@ -448,8 +454,8 @@ def physics(a, direction, jump, hold=False):
         else: a['slide']=0; travel+=direction*speed*DT
         if k!='cyan' and jump and (not a['slow'] or a['kind']=='runner') and (a['ground'] or a.get('airJump') or (k=='orange' and a.get('extraJump',1))):
             if not a['ground']: a['airJump']=max(0,a.get('airJump',0)-1);a['extraJump']=max(0,a.get('extraJump',1)-1)
-            a['vy']=-650*({'green':.85,'yellow':1.3 if lv==10 else 1.,'orange':grow(a,.83,.93) if not a['ground'] else grow(a,.92,1.1)}.get(k,1))*(BALANCE['mushroomJump'] if mushroom_pass(a) else 1); a['ground']=False
-            if k=='yellow' and lv==10:a['energy']=min(1.,a['energy']+.5)
+            a['vy']=-650*({'green':.78,'yellow':1.3 if lv==10 else 1.,'orange':grow(a,.83,.93) if not a['ground'] else grow(a,.92,1.1)}.get(k,1))*(BALANCE['mushroomJump'] if mushroom_pass(a) else 1); a['ground']=False
+            if k=='yellow' and lv==10:a['energy']=min(1.,a['energy']+.3)
     if a.get('dash',0)>0:
         travel=a.get('dashDir',1)*BALANCE['dashSpeed']*min(DT,a['dash']); a['dash']=max(0,a['dash']-DT)
         if a['dash']<1e-8: a['dash']=0; a['tagGrace']=max(a['tagGrace'],DT)
@@ -478,6 +484,7 @@ def physics(a, direction, jump, hold=False):
     if a.get('anchorPull') and (abs(a['x']-a['anchorEnd'])<1e-6 or abs(a['x']-oldx-travel)>1e-6): a['anchorPull']=0; a['anchorShow']=min(a['anchorShow'],.12)
     k=a.get('character','blue')
     a['climbing224']=False
+    special=(k=='cyan' and (hold or jump)) or (k=='green' and (wall_toward226(a,direction) or ((hold or jump) and not direction)))
     if special and (a.get('energy',1)>0 or (k=='cyan' and lv==10 and ceiling_contact(a))) and (k=='cyan' or class_wall(a)) and not a.get('wallJump224',0):
         if k=='cyan' and lv==10 and ceiling_contact(a):a['energy']=min(1.,a.get('energy',1.)+DT/grow(a,2.4,2.0))
         else:a['energy']=max(0,a.get('energy',1)-DT/(grow(a,2.,3.5) if k=='cyan' else grow(a,2.3,3.3)))
@@ -506,7 +513,7 @@ def prediction_physics221(a):
     return physics if BARRICADES or a['size']!=30 or a.get('caught') or any(a.get(k) for k in _PRED_EFFECTS221) or a.get('wrapPass') else fast_prediction221
 
 def fast_prediction221(a,d,jump,hold=False):
-    k=a.get('character','blue');lv=a.get('level',1);special=k in ('cyan','green') and (hold or jump)
+    k=a.get('character','blue');lv=a.get('level',1);special=(k=='cyan' and (hold or jump)) or (k=='green' and (wall_toward226(a,d) or ((hold or jump) and not d)))
     if a['ground']:
         if k in ('cyan','green') and not special:a['energy']=min(1.,a.get('energy',1.)+DT/(grow(a,2.4,2.0) if k=='cyan' else 3.0))
         if k=='orange':a['extraJump']=max_air(a)
@@ -519,8 +526,8 @@ def fast_prediction221(a,d,jump,hold=False):
     else:a['slide']=0;travel=d*(240*mult)*DT
     if k!='cyan' and jump and (a['ground'] or (k=='orange' and a.get('extraJump',1))):
         if not a['ground']:a['extraJump']=max(0,a.get('extraJump',1)-1)
-        a['vy']=-650*({'green':.85,'yellow':1.3 if lv==10 else 1.,'orange':grow(a,.83,.93) if not a['ground'] else grow(a,.92,1.1)}.get(k,1));a['ground']=False
-        if k=='yellow' and lv==10:a['energy']=min(1.,a['energy']+.5)
+        a['vy']=-650*({'green':.78,'yellow':1.3 if lv==10 else 1.,'orange':grow(a,.83,.93) if not a['ground'] else grow(a,.92,1.1)}.get(k,1));a['ground']=False
+        if k=='yellow' and lv==10:a['energy']=min(1.,a['energy']+.3)
     if a.get('wallJump224',0)>0:
         travel=a['wallJumpDir224']*240*grow(a,1.,1.5)*DT;a['wallJump224']=max(0.,a['wallJump224']-DT)
     oldx=a['x'];x=oldx+travel;y=a['y']
@@ -532,6 +539,7 @@ def fast_prediction221(a,d,jump,hold=False):
     x=clamp(x,35,1065);a['x']=x
     if (x==35 and a['slide']<0) or (x==1065 and a['slide']>0):a['slide']=0
     a['climbing224']=False
+    special=(k=='cyan' and (hold or jump)) or (k=='green' and (wall_toward226(a,d) or ((hold or jump) and not d)))
     if special and (a.get('energy',1)>0 or (k=='cyan' and lv==10 and ceiling_contact(a))) and (k=='cyan' or class_wall(a)) and not a.get('wallJump224',0):
         if k=='cyan' and lv==10 and ceiling_contact(a):a['energy']=min(1.,a.get('energy',1.)+DT/grow(a,2.4,2.0))
         else:a['energy']=max(0,a.get('energy',1)-DT/(grow(a,2.,3.5) if k=='cyan' else grow(a,2.3,3.3)))
@@ -1275,10 +1283,10 @@ def update_effects(r):
         elif r['clone'] and can_tag(a,r['clone']):
             if not shield_contact(r,a,r['clone']): a['stun']=max(a['stun'],BALANCE['cloneStun'])
             r['clone']=None; r['cloneTime']=0; fx(r,*center(a),45,RED); event(r,'cloneHit')
-    # A Lv.10 Revira Oni's restraint counts only while at least 500px away.
+    # A Lv.10 Revira Oni's restraint counts only while at least 400px away.
     for captive in r['actors'].values():
         if not captive.get('caught') or captive.get('eliminated') or captive.get('restraintTime225') is None or captive['slot'] in r.get('departed',set()):continue
-        captive['restraintRunning225']=distance(center(captive),center(b))>=500-1e-7
+        captive['restraintRunning225']=distance(center(captive),center(b))>=400-1e-7
         if captive['restraintRunning225']:
             captive['restraintTime225']=max(0.,captive['restraintTime225']-DT)
             if captive['restraintTime225']<=1e-8:
