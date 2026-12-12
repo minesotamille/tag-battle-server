@@ -4,7 +4,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.22.7' # new room rules and live resume semantics
+VERSION='20.22.8' # new room rules and live resume semantics
 RELEASE=VERSION
 PROTOCOL=19
 import accounts, social
@@ -288,13 +288,13 @@ BALANCE = {
     'scoreNearRadius': 300, 'scoreNear': 3,
     'scoreCatch1': 300, 'scoreCatch2': 160, 'scoreCatch3': 120, 'scoreRemaining': 3,
 }
-RULESET_ID=hashlib.sha256((json.dumps(BALANCE,sort_keys=True)+'|projectile227|rate0.7').encode()).hexdigest()[:8]
+RULESET_ID=hashlib.sha256((json.dumps(BALANCE,sort_keys=True)+'|projectile228|speed700|radius7|circle|rate0.7').encode()).hexdigest()[:8]
 DT=1/60
 GAME_RATE=0.7
 REAL_STEP=DT/GAME_RATE
-SHOT_SPEED=450.
+SHOT_SPEED=700.
 SHOT_RANGE=600.
-SHOT_RADIUS=9.
+SHOT_RADIUS=7.
 SHOT_WINDUP_TICKS=18
 SHOT_COOLDOWN_TICKS=90
 MAPS={'classic': [[20, 680, 1060, 20], [140, 570, 310, 12], [650, 570, 310, 12], [395, 460, 310, 12], [100, 350, 260, 12], [740, 350, 260, 12], [390, 240, 320, 12], [120, 175, 180, 12], [800, 175, 180, 12]], 'zigzag': [[20, 680, 1060, 20], [70, 570, 250, 12], [780, 570, 250, 12], [265, 450, 235, 12], [600, 450, 235, 12], [65, 330, 235, 12], [800, 330, 235, 12], [250, 210, 235, 12], [615, 210, 235, 12], [485, 555, 130, 12], [485, 310, 130, 12]], 'towers': [[20, 680, 1060, 20], [170, 565, 760, 12], [280, 450, 540, 12], [390, 335, 320, 12], [485, 220, 130, 12], [45, 465, 100, 12], [955, 465, 100, 12], [140, 350, 100, 12], [860, 350, 100, 12]], 'ladder': [[20, 680, 1060, 20], [95, 555, 210, 12], [440, 555, 220, 12], [795, 555, 210, 12], [225, 430, 240, 12], [635, 430, 240, 12], [55, 305, 140, 12], [310, 305, 145, 12], [645, 305, 145, 12], [905, 305, 140, 12], [45, 190, 105, 12], [250, 190, 105, 12], [495, 190, 110, 12], [745, 190, 105, 12], [950, 190, 105, 12]], 'frost': [[20, 680, 1060, 20], [90, 560, 210, 12], [800, 560, 210, 12], [250, 440, 180, 12], [650, 440, 180, 12], [80, 320, 210, 12], [810, 320, 210, 12], [250, 200, 180, 12], [650, 200, 180, 12], [455, 560, 130, 12], [455, 320, 130, 12], [70, 200, 110, 12], [920, 200, 110, 12]]}
@@ -1215,8 +1215,13 @@ def crystals204(r):
 # Experimental projectile-only capture. All times are simulation ticks.
 def shot_entry227(x,nx,y,rect,radius=SHOT_RADIUS):
     l,t,rr,bb=rect
-    if not t-radius<=y<=bb+radius or max(x,nx)<l-radius or min(x,nx)>rr+radius:return float('inf')
-    return max(0.,l-radius-x if nx>=x else x-rr-radius)
+    # Horizontal swept circle vs rectangle: rounded corners, not a square hitbox.
+    dy=max(t-y,0.,y-bb)
+    if dy>radius:return float('inf')
+    reach=math.sqrt(max(0.,radius*radius-dy*dy))
+    left,right=l-reach,rr+reach
+    if max(x,nx)<left or min(x,nx)>right:return float('inf')
+    return max(0.,left-x if nx>=x else x-right)
 
 def shot_wall227(x,nx,y):
     return min((shot_entry227(x,nx,y,(l,t,l+w,t+h)) for i,(l,t,w,h) in enumerate(PLATFORMS) if i in ACTIVE_IDS),default=float('inf'))
@@ -1229,7 +1234,8 @@ def cpu_shot227(r,b):
         if q.get('tagGrace',0)>0 or embedded_in_stage(q):continue
         qx,qy=center(q);d=sign(qx-x) or b.get('face',1)
         if abs(qy-y)>q['size']/2+SHOT_RADIUS or abs(qx-x)>SHOT_RANGE-25:continue
-        if shot_wall227(x,qx,y)<shot_entry227(x,qx,y,box(q)):continue
+        entry=shot_entry227(x,qx,y,box(q))
+        if not math.isfinite(entry) or shot_wall227(x,qx,y)<=entry:continue
         candidates.append((abs(qx-x),d))
     if not candidates:return False
     b['face']=min(candidates)[1]
@@ -1252,7 +1258,7 @@ def projectiles227(r):
             x,y=center(b);d=b.get('shotDir227',1)
             if not embedded_in_stage(b):
                 r['entitySeq']+=1
-                r['shots'].append(dict(id=r['entitySeq'],kind='capture227',x=x,y=y,d=d,t=SHOT_RANGE/SHOT_SPEED,remaining=SHOT_RANGE))
+                r['shots'].append(dict(id=r['entitySeq'],kind='capture227',x=x,y=y,d=d,radius=SHOT_RADIUS,t=SHOT_RANGE/SHOT_SPEED,remaining=SHOT_RANGE))
                 event(r,'shot227')
     shots=[]
     for s in r['shots']:
@@ -1622,7 +1628,7 @@ def remove_room(r,reason):
 WATCHERS={}
 def watch_frame(r):
     actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),eliminated=bool(a.get('eliminated')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),character=a.get('character'),level=a.get('level',1),near224=a.get('near224',0),normSlow224=a.get('normSlow224',1),prideCount224=a.get('prideCount224',0),rescues=a.get('rescues',0),rescueProgress=a.get('rescueProgress',0),rescueNeed=a.get('rescueNeed',1.2),restraintTime225=a.get('restraintTime225'),restraintRunning225=a.get('restraintRunning225',False),energy=a.get('energy',1),extraJump=a.get('extraJump',1),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime','prideBoostTime','reviraSlowTime','prideEnemyTime')}) for i,a in r['actors'].items()]
-    return dict(type='watch_state',gameRate=GAME_RATE,crystals=r.get('crystals',[]),crystalBank=r.get('crystalBank',0),map=r['active_map'],tick=r['ticks'],elapsed=round(r['ticks']/60,3),limit=r['limit'],winner=r['winner'],actors=actors,shots=[dict(kind='capture227',x=round(x['x'],1),y=round(x['y'],1),d=x['d']) for x in r['shots']],fx=r['fx'][:16],blockades=r['blockades'][:8],events=r['events'][:16])
+    return dict(type='watch_state',gameRate=GAME_RATE,crystals=r.get('crystals',[]),crystalBank=r.get('crystalBank',0),map=r['active_map'],tick=r['ticks'],elapsed=round(r['ticks']/60,3),limit=r['limit'],winner=r['winner'],actors=actors,shots=[dict(kind='capture227',x=round(x['x'],1),y=round(x['y'],1),d=x['d'],radius=x.get('radius',SHOT_RADIUS)) for x in r['shots']],fx=r['fx'][:16],blockades=r['blockades'][:8],events=r['events'][:16])
 
 async def persist_replay(data):
     for delay in (0,1,3):
