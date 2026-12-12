@@ -4,7 +4,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.22.6' # new room rules and live resume semantics
+VERSION='20.22.7' # new room rules and live resume semantics
 RELEASE=VERSION
 PROTOCOL=19
 import accounts, social
@@ -288,8 +288,15 @@ BALANCE = {
     'scoreNearRadius': 300, 'scoreNear': 3,
     'scoreCatch1': 300, 'scoreCatch2': 160, 'scoreCatch3': 120, 'scoreRemaining': 3,
 }
-RULESET_ID=hashlib.sha256(json.dumps(BALANCE,sort_keys=True).encode()).hexdigest()[:8]
+RULESET_ID=hashlib.sha256((json.dumps(BALANCE,sort_keys=True)+'|projectile227|rate0.7').encode()).hexdigest()[:8]
 DT=1/60
+GAME_RATE=0.7
+REAL_STEP=DT/GAME_RATE
+SHOT_SPEED=450.
+SHOT_RANGE=600.
+SHOT_RADIUS=9.
+SHOT_WINDUP_TICKS=18
+SHOT_COOLDOWN_TICKS=90
 MAPS={'classic': [[20, 680, 1060, 20], [140, 570, 310, 12], [650, 570, 310, 12], [395, 460, 310, 12], [100, 350, 260, 12], [740, 350, 260, 12], [390, 240, 320, 12], [120, 175, 180, 12], [800, 175, 180, 12]], 'zigzag': [[20, 680, 1060, 20], [70, 570, 250, 12], [780, 570, 250, 12], [265, 450, 235, 12], [600, 450, 235, 12], [65, 330, 235, 12], [800, 330, 235, 12], [250, 210, 235, 12], [615, 210, 235, 12], [485, 555, 130, 12], [485, 310, 130, 12]], 'towers': [[20, 680, 1060, 20], [170, 565, 760, 12], [280, 450, 540, 12], [390, 335, 320, 12], [485, 220, 130, 12], [45, 465, 100, 12], [955, 465, 100, 12], [140, 350, 100, 12], [860, 350, 100, 12]], 'ladder': [[20, 680, 1060, 20], [95, 555, 210, 12], [440, 555, 220, 12], [795, 555, 210, 12], [225, 430, 240, 12], [635, 430, 240, 12], [55, 305, 140, 12], [310, 305, 145, 12], [645, 305, 145, 12], [905, 305, 140, 12], [45, 190, 105, 12], [250, 190, 105, 12], [495, 190, 110, 12], [745, 190, 105, 12], [950, 190, 105, 12]], 'frost': [[20, 680, 1060, 20], [90, 560, 210, 12], [800, 560, 210, 12], [250, 440, 180, 12], [650, 440, 180, 12], [80, 320, 210, 12], [810, 320, 210, 12], [250, 200, 180, 12], [650, 200, 180, 12], [455, 560, 130, 12], [455, 320, 130, 12], [70, 200, 110, 12], [920, 200, 110, 12]]}
 RULES={'zigzag': {'oneWay': [3, 4, 7, 8, 9, 10], 'moving': {'9': [30, 360, 0], '10': [40, 360, 180]}}, 'frost': {'ice': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 'blink': {'9': 0, '10': 180, '11': 90, '12': 270}}}
 for _rule in RULES.values():
@@ -1205,6 +1212,64 @@ def crystals204(r):
         while stack and (not r['actors'][stack[-1]].get('eliminated') or stack[-1] in r.get('departed',set())):stack.pop()
     if r['ticks']%60==0:spawn_crystals204(r)
 
+# Experimental projectile-only capture. All times are simulation ticks.
+def shot_entry227(x,nx,y,rect,radius=SHOT_RADIUS):
+    l,t,rr,bb=rect
+    if not t-radius<=y<=bb+radius or max(x,nx)<l-radius or min(x,nx)>rr+radius:return float('inf')
+    return max(0.,l-radius-x if nx>=x else x-rr-radius)
+
+def shot_wall227(x,nx,y):
+    return min((shot_entry227(x,nx,y,(l,t,l+w,t+h)) for i,(l,t,w,h) in enumerate(PLATFORMS) if i in ACTIVE_IDS),default=float('inf'))
+
+def cpu_shot227(r,b):
+    if b.get('shotCooldown227',0)>0 or b.get('shotWindup227',0)>0:return False
+    x,y=center(b)
+    candidates=[]
+    for q in alive(r):
+        if q.get('tagGrace',0)>0 or embedded_in_stage(q):continue
+        qx,qy=center(q);d=sign(qx-x) or b.get('face',1)
+        if abs(qy-y)>q['size']/2+SHOT_RADIUS or abs(qx-x)>SHOT_RANGE-25:continue
+        if shot_wall227(x,qx,y)<shot_entry227(x,qx,y,box(q)):continue
+        candidates.append((abs(qx-x),d))
+    if not candidates:return False
+    b['face']=min(candidates)[1]
+    return True
+
+def request_shot227(r,b):
+    if b.get('kind')!='oni' or b.get('caught') or b.get('stun') or b.get('shotCooldown227',0)>0 or b.get('shotWindup227',0)>0:return False
+    b['shotWindup227']=SHOT_WINDUP_TICKS
+    b['shotDir227']=b.get('face',1) or 1
+    b['shotCooldown227']=SHOT_COOLDOWN_TICKS
+    return True
+
+def projectiles227(r):
+    b=r['b'];hits=set()
+    b['shotCooldown227']=max(0,b.get('shotCooldown227',0)-1)
+    w=b.get('shotWindup227',0)
+    if w:
+        b['shotWindup227']=w-1
+        if w==1:
+            x,y=center(b);d=b.get('shotDir227',1)
+            if not embedded_in_stage(b):
+                r['entitySeq']+=1
+                r['shots'].append(dict(id=r['entitySeq'],kind='capture227',x=x,y=y,d=d,t=SHOT_RANGE/SHOT_SPEED,remaining=SHOT_RANGE))
+                event(r,'shot227')
+    shots=[]
+    for s in r['shots']:
+        x=s['x'];y=s['y'];step=min(SHOT_SPEED*DT,s['remaining']);nx=x+s['d']*step
+        wall=shot_wall227(x,nx,y);best=float('inf');hit=None
+        for q in alive(r):
+            if q['slot'] in hits or q.get('tagGrace',0)>0 or q.get('dash',0)>0 or embedded_in_stage(q):continue
+            entry=shot_entry227(x,nx,y,box(q))
+            if entry<best:best=entry;hit=q
+        if hit is not None and best<wall:
+            hits.add(hit['slot']);continue
+        if math.isfinite(wall):continue
+        s['remaining']-=step;s['x']=nx;s['t']=s['remaining']/SHOT_SPEED
+        if s['remaining']>1e-8 and 20<nx<1080:shots.append(s)
+    r['shots']=shots
+    return hits
+
 def update_effects(r):
     runners=alive(r); b=r['b']
     for q in r['actors'].values():
@@ -1220,22 +1285,7 @@ def update_effects(r):
                 if distance(center(a),(v['x'],v['y']))<BALANCE['blastRange']: a['stun']=BALANCE['blastStun']
             fx(r,v['x'],v['y'],BALANCE['blastRange'],RED); event(r,'blastHit')
         r[k]=None
-    shots=[]
-    for s in r['shots']:
-        old=s['x']; s['x']+=s['d']*BALANCE['snowSpeed']*DT; s['t']-=DT; hit=None; nearest=float('inf')
-        for q in (b,r['clone']):
-            if not q: continue
-            l,t,rr,bb=box(q)
-            if not t<=s['y']<=bb or max(old,s['x'])<l or min(old,s['x'])>rr: continue
-            entry=max(0,l-old if s['d']>0 else old-rr)
-            if entry<nearest: hit=q; nearest=entry
-        if snow_wall_hit(r,s,old,nearest): continue
-        if hit is not None:
-            if hit is r['clone']: r['clone']=None; r['cloneTime']=0
-            else: b['slow']=BALANCE['snowSlow']; cancel_anchor(r,b)
-            event(r,'snowHit')
-        elif s['t']>0 and 20<s['x']<1080: shots.append(s)
-    r['shots']=shots
+    shot_hits=projectiles227(r)
     mines=[]
     for m in r['mines']:
         i=m.get('support',-1)
@@ -1267,7 +1317,7 @@ def update_effects(r):
             r['a']=target; physics(r['clone'],*clone_control(r))
     new_effects(r)
     for a in runners:
-        if can_tag(a,b) and not shield_contact(r,a,b):
+        if a['slot'] in shot_hits:
             a['caught']=True; a['tele']+=1; a['rescueNeed']=grow(b,4.,6.) if b.get('character')=='pink' else 1.2; a['eliminated']=bool(a.get('rescues',0));
             instant=a.get('character')=='pink' and a.get('level')==10 and not a.get('instant224')
             a['restraintTime225']=18. if b.get('character')=='pink' and b.get('level')==10 and not a['eliminated'] and not instant else None
@@ -1280,9 +1330,6 @@ def update_effects(r):
             if a['slot'] in r.get('stats',{}): r['stats'][a['slot']]['caughtAt']=r['ticks']/60
             if instant:
                 used=a.get('rescues',0);restore204(r,a);a['rescues']=used;event(r,'instantRevive224');r['fx'].append(dict(kind='instantRevive224',x=a['x'],y=a['y']-a['size'],r=40,t=1.5,color='#8fffc5'))
-        elif r['clone'] and can_tag(a,r['clone']):
-            if not shield_contact(r,a,r['clone']): a['stun']=max(a['stun'],BALANCE['cloneStun'])
-            r['clone']=None; r['cloneTime']=0; fx(r,*center(a),45,RED); event(r,'cloneHit')
     # A Lv.10 Revira Oni's restraint counts only while at least 400px away.
     for captive in r['actors'].values():
         if not captive.get('caught') or captive.get('eliminated') or captive.get('restraintTime225') is None or captive['slot'] in r.get('departed',set()):continue
@@ -1575,7 +1622,7 @@ def remove_room(r,reason):
 WATCHERS={}
 def watch_frame(r):
     actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),eliminated=bool(a.get('eliminated')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),character=a.get('character'),level=a.get('level',1),near224=a.get('near224',0),normSlow224=a.get('normSlow224',1),prideCount224=a.get('prideCount224',0),rescues=a.get('rescues',0),rescueProgress=a.get('rescueProgress',0),rescueNeed=a.get('rescueNeed',1.2),restraintTime225=a.get('restraintTime225'),restraintRunning225=a.get('restraintRunning225',False),energy=a.get('energy',1),extraJump=a.get('extraJump',1),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime','prideBoostTime','reviraSlowTime','prideEnemyTime')}) for i,a in r['actors'].items()]
-    return dict(type='watch_state',crystals=r.get('crystals',[]),crystalBank=r.get('crystalBank',0),map=r['active_map'],tick=r['ticks'],elapsed=round(r['ticks']/60,3),limit=r['limit'],winner=r['winner'],actors=actors,shots=[dict(x=round(x['x'],1),y=round(x['y'],1)) for x in r['shots']],fx=r['fx'][:16],blockades=r['blockades'][:8],events=r['events'][:16])
+    return dict(type='watch_state',gameRate=GAME_RATE,crystals=r.get('crystals',[]),crystalBank=r.get('crystalBank',0),map=r['active_map'],tick=r['ticks'],elapsed=round(r['ticks']/60,3),limit=r['limit'],winner=r['winner'],actors=actors,shots=[dict(kind='capture227',x=round(x['x'],1),y=round(x['y'],1),d=x['d']) for x in r['shots']],fx=r['fx'][:16],blockades=r['blockades'][:8],events=r['events'][:16])
 
 async def persist_replay(data):
     for delay in (0,1,3):
@@ -1801,7 +1848,7 @@ async def handler(ws):
             elif phase=='playing' and typ=='input' and m.get('round')==room['round']:
                 d=m.get('move'); seq=m.get('seq'); inp=room['inputs'][slot]
                 if not room['actors'][slot].get('caught') and type(d) is int and d in (-1,0,1) and type(seq) is int and inp['seq']<seq<2**31:
-                    inp['move']=d; inp['last']=now; inp['seq']=seq; inp['hold']=m.get('hold') is True; inp['jump']|=m.get('jump') is True and now>=room['start']; inp['skill']=inp['ult']=False
+                    inp['move']=d; inp['last']=now; inp['seq']=seq; inp['hold']=m.get('hold') is True; inp['jump']|=m.get('jump') is True and now>=room['start']; inp['skill']|=m.get('skill') is True and now>=room['start']; inp['ult']=False
             elif phase=='result' and m.get('round')==room['round']:
                 if typ=='lobby': lobby(room,'back')
                 elif typ=='rematch' and not room['reserved'] and not room.get('departed') and len(room['clients'])==sum(not a['bot'] for a in room['actors'].values()):
@@ -1856,7 +1903,8 @@ async def tick_loop():
                     cost=time.monotonic()-bot_start;BOT_WORK221+=cost;BOT_MAX221=max(BOT_MAX221,cost)
                 elif now-inp['last']>.4: inp['move']=0; inp['hold']=inp['jump']=inp['skill']=inp['ult']=False
                 if inp['move']: a['face']=inp['move']
-                # Active abilities are disabled in v20.0.
+                # Direction is locked during windup; CPU and humans share the same attack.
+                if a['kind']=='oni' and (cpu_shot227(r,a) if a.get('bot') else inp['skill']):request_shot227(r,a)
                 inp['skill']=inp['ult']=False
                 was_shield=a.get('shield',0)
                 ox,oy,tele=a['x'],a['y'],a['tele']
@@ -1885,11 +1933,11 @@ async def tick_loop():
                         records=match_records218(r)
                         asyncio.create_task(persist_match(r,awards,records,r['match_id']))
             # Send capture events immediately, rather than waiting for the next 30 Hz snapshot.
-            if r['ticks']%2==0 or r['winner'] or 'tag' in r['events']: send_state(r)
+            if r['ticks']%7 in (0,1,3,4,6) or r['winner'] or 'tag' in r['events'] or 'shot227' in r['events']: send_state(r)
         CPU_PLAN_DEADLINE=float('inf')
         BOT_METRICS221.append((now,BOT_WORK221*1000,BOT_MAX221*1000,BOT_STEPS221,BOT_SEARCHES221,BOT_DEFER221))
         TICK_METRICS220.append((now,(time.monotonic()-now)*1000,max(0,(now-next_tick)*1000)))
-        next_tick+=DT
+        next_tick+=REAL_STEP
         if next_tick<time.monotonic()-.1: next_tick=time.monotonic()
         await asyncio.sleep(max(0,next_tick-time.monotonic()))
 
