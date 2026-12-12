@@ -4,7 +4,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.22.9' # new room rules and live resume semantics
+VERSION='20.22.10' # new room rules and live resume semantics
 RELEASE=VERSION
 PROTOCOL=19
 import accounts, social
@@ -292,7 +292,7 @@ RULESET_ID=hashlib.sha256((json.dumps(BALANCE,sort_keys=True)+'|projectile228|sp
 DT=1/60
 GAME_RATE=0.7
 REAL_STEP=DT/GAME_RATE
-SHOT_SPEED=1400.
+SHOT_SPEED=1120.
 SHOT_RANGE=600.
 SHOT_RADIUS=7.
 SHOT_COOLDOWN_TICKS=42  # 42 simulation ticks = 1 real second at 0.7x
