@@ -4,7 +4,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.22.8' # new room rules and live resume semantics
+VERSION='20.22.9' # new room rules and live resume semantics
 RELEASE=VERSION
 PROTOCOL=19
 import accounts, social
@@ -292,11 +292,10 @@ RULESET_ID=hashlib.sha256((json.dumps(BALANCE,sort_keys=True)+'|projectile228|sp
 DT=1/60
 GAME_RATE=0.7
 REAL_STEP=DT/GAME_RATE
-SHOT_SPEED=700.
+SHOT_SPEED=1400.
 SHOT_RANGE=600.
 SHOT_RADIUS=7.
-SHOT_WINDUP_TICKS=18
-SHOT_COOLDOWN_TICKS=90
+SHOT_COOLDOWN_TICKS=42  # 42 simulation ticks = 1 real second at 0.7x
 MAPS={'classic': [[20, 680, 1060, 20], [140, 570, 310, 12], [650, 570, 310, 12], [395, 460, 310, 12], [100, 350, 260, 12], [740, 350, 260, 12], [390, 240, 320, 12], [120, 175, 180, 12], [800, 175, 180, 12]], 'zigzag': [[20, 680, 1060, 20], [70, 570, 250, 12], [780, 570, 250, 12], [265, 450, 235, 12], [600, 450, 235, 12], [65, 330, 235, 12], [800, 330, 235, 12], [250, 210, 235, 12], [615, 210, 235, 12], [485, 555, 130, 12], [485, 310, 130, 12]], 'towers': [[20, 680, 1060, 20], [170, 565, 760, 12], [280, 450, 540, 12], [390, 335, 320, 12], [485, 220, 130, 12], [45, 465, 100, 12], [955, 465, 100, 12], [140, 350, 100, 12], [860, 350, 100, 12]], 'ladder': [[20, 680, 1060, 20], [95, 555, 210, 12], [440, 555, 220, 12], [795, 555, 210, 12], [225, 430, 240, 12], [635, 430, 240, 12], [55, 305, 140, 12], [310, 305, 145, 12], [645, 305, 145, 12], [905, 305, 140, 12], [45, 190, 105, 12], [250, 190, 105, 12], [495, 190, 110, 12], [745, 190, 105, 12], [950, 190, 105, 12]], 'frost': [[20, 680, 1060, 20], [90, 560, 210, 12], [800, 560, 210, 12], [250, 440, 180, 12], [650, 440, 180, 12], [80, 320, 210, 12], [810, 320, 210, 12], [250, 200, 180, 12], [650, 200, 180, 12], [455, 560, 130, 12], [455, 320, 130, 12], [70, 200, 110, 12], [920, 200, 110, 12]]}
 RULES={'zigzag': {'oneWay': [3, 4, 7, 8, 9, 10], 'moving': {'9': [30, 360, 0], '10': [40, 360, 180]}}, 'frost': {'ice': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 'blink': {'9': 0, '10': 180, '11': 90, '12': 270}}}
 for _rule in RULES.values():
@@ -1227,7 +1226,7 @@ def shot_wall227(x,nx,y):
     return min((shot_entry227(x,nx,y,(l,t,l+w,t+h)) for i,(l,t,w,h) in enumerate(PLATFORMS) if i in ACTIVE_IDS),default=float('inf'))
 
 def cpu_shot227(r,b):
-    if b.get('shotCooldown227',0)>0 or b.get('shotWindup227',0)>0:return False
+    if b.get('shotCooldown227',0)>0:return False
     x,y=center(b)
     candidates=[]
     for q in alive(r):
@@ -1242,24 +1241,18 @@ def cpu_shot227(r,b):
     return True
 
 def request_shot227(r,b):
-    if b.get('kind')!='oni' or b.get('caught') or b.get('stun') or b.get('shotCooldown227',0)>0 or b.get('shotWindup227',0)>0:return False
-    b['shotWindup227']=SHOT_WINDUP_TICKS
-    b['shotDir227']=b.get('face',1) or 1
+    if b.get('kind')!='oni' or b.get('caught') or b.get('stun') or b.get('shotCooldown227',0)>0:return False
     b['shotCooldown227']=SHOT_COOLDOWN_TICKS
+    if not embedded_in_stage(b):
+        x,y=center(b);d=b.get('face',1) or 1
+        r['entitySeq']+=1
+        r['shots'].append(dict(id=r['entitySeq'],kind='capture227',x=x,y=y,d=d,radius=SHOT_RADIUS,t=SHOT_RANGE/SHOT_SPEED,remaining=SHOT_RANGE))
+        event(r,'shot227')
     return True
 
 def projectiles227(r):
     b=r['b'];hits=set()
     b['shotCooldown227']=max(0,b.get('shotCooldown227',0)-1)
-    w=b.get('shotWindup227',0)
-    if w:
-        b['shotWindup227']=w-1
-        if w==1:
-            x,y=center(b);d=b.get('shotDir227',1)
-            if not embedded_in_stage(b):
-                r['entitySeq']+=1
-                r['shots'].append(dict(id=r['entitySeq'],kind='capture227',x=x,y=y,d=d,radius=SHOT_RADIUS,t=SHOT_RANGE/SHOT_SPEED,remaining=SHOT_RANGE))
-                event(r,'shot227')
     shots=[]
     for s in r['shots']:
         x=s['x'];y=s['y'];step=min(SHOT_SPEED*DT,s['remaining']);nx=x+s['d']*step
@@ -1909,7 +1902,7 @@ async def tick_loop():
                     cost=time.monotonic()-bot_start;BOT_WORK221+=cost;BOT_MAX221=max(BOT_MAX221,cost)
                 elif now-inp['last']>.4: inp['move']=0; inp['hold']=inp['jump']=inp['skill']=inp['ult']=False
                 if inp['move']: a['face']=inp['move']
-                # Direction is locked during windup; CPU and humans share the same attack.
+                # Fire immediately on the authoritative simulation tick; CPU and humans share the same attack.
                 if a['kind']=='oni' and (cpu_shot227(r,a) if a.get('bot') else inp['skill']):request_shot227(r,a)
                 inp['skill']=inp['ult']=False
                 was_shield=a.get('shield',0)
