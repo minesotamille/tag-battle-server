@@ -4,7 +4,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets import broadcast
 
-VERSION='20.22.10' # new room rules and live resume semantics
+VERSION='20.22.11' # new room rules and live resume semantics
 RELEASE=VERSION
 PROTOCOL=19
 import accounts, social
@@ -288,7 +288,7 @@ BALANCE = {
     'scoreNearRadius': 300, 'scoreNear': 3,
     'scoreCatch1': 300, 'scoreCatch2': 160, 'scoreCatch3': 120, 'scoreRemaining': 3,
 }
-RULESET_ID=hashlib.sha256((json.dumps(BALANCE,sort_keys=True)+'|projectile228|speed700|radius7|circle|rate0.7').encode()).hexdigest()[:8]
+RULESET_ID=hashlib.sha256((json.dumps(BALANCE,sort_keys=True)+'|projectile2211|speed1120|radius7|circle|rate0.7|hp3|repeat-rescue|no-revival').encode()).hexdigest()[:8]
 DT=1/60
 GAME_RATE=0.7
 REAL_STEP=DT/GAME_RATE
@@ -316,7 +316,7 @@ BLUE='#37b9ff'; RED='#ff5564'
 def clamp(x,a,b): return max(a,min(b,x))
 def sign(x): return (x>0)-(x<0)
 def player(x,kind):
-    return dict(x=x,y=650,kind=kind,vy=0,ground=False,size=30,slow=0,boost=0,ghost=0,wrap=0,wrapPass=None,resize=0,stun=0,knock=0,knockTime=0,tele=0,slide=0,face=1 if x<550 else -1,dash=0,dashDir=1,anchorPull=0,anchorEnd=0,anchorX=0,anchorY=0,anchorShow=0,airJump=0,shield=0,shieldSlow=0,mushBuff=0,hallucination=0,tagGrace=0)
+    return dict(x=x,y=650,kind=kind,vy=0,ground=False,size=30,slow=0,boost=0,ghost=0,wrap=0,wrapPass=None,resize=0,stun=0,knock=0,knockTime=0,tele=0,slide=0,face=1 if x<550 else -1,dash=0,dashDir=1,anchorPull=0,anchorEnd=0,anchorX=0,anchorY=0,anchorShow=0,airJump=0,shield=0,shieldSlow=0,mushBuff=0,hallucination=0,tagGrace=0,hp=3 if kind=='runner' else None)
 def box(a): return (a['x']-a['size']/2,a['y']-a['size'],a['x']+a['size']/2,a['y'])
 def overlap(a,b): return a[0]<b[2] and a[2]>b[0] and a[1]<b[3] and a[3]>b[1]
 BARRICADES=[]
@@ -901,13 +901,13 @@ def bot_control(r,slot):
             ai['oniVy2222']=.65*ai.get('oniVy2222',0)+.35*clamp((b['y']-prev[1])/elapsed,-650,650)
         else:ai['oniVx2222']=ai['oniVy2222']=0
         ai['oniSample2222']=(b['x'],b['y'],tick,b.get('tele',0))
-        captives=[q for q in r['actors'].values() if q.get('caught') and not q.get('eliminated') and q.get('rescues',0)<1 and q['slot'] not in r.get('departed',set())]
+        captives=[q for q in r['actors'].values() if q.get('caught') and not q.get('eliminated') and q['slot'] not in r.get('departed',set())]
         if captives and threat>190:
             eligible=[q for q in captives if distance(center(q),center(b))>max(155,distance(center(q),center(a))*.80+65) and not crosses_oni2223(a,q['x'],q['y'],b)]
             if eligible:
                 q=min(eligible,key=lambda q:distance(center(q),center(a)));target=q;task='rescue'
                 if overlap(box(a),box(q)):ai.pop('motion',None);ai['task']=('rescue',q['slot']);return 0,False,False
-        if target is None and r.get('crystalBank',0)<BALANCE['crystalCapacity'] and threat>(180 if k=='purple' else 205) and r.get('crystals'):
+        if target is None and k=='purple' and threat>(180 if k=='purple' else 205) and r.get('crystals'):
             blocked=ai.setdefault('crystalAvoid208',{});
             for key in list(blocked):
                 if tick>=blocked[key]:del blocked[key]
@@ -1147,6 +1147,7 @@ def finish_recall(r,go):
 # v20.5: team crystal bank, single-life revival and cumulative rescue.
 def spawn_crystals204(r):
     crystals=r.setdefault('crystals',[])
+    if not any(a.get('character')=='purple' for a in r['actors'].values()):return
     rule=RULES.get(ACTIVE_MAP,{})
     ids=[i for i in ACTIVE_IDS if i not in rule.get('moving',{}) and i not in rule.get('blink',{}) and PLATFORMS[i][2]>=45]
     for _ in range(80):
@@ -1174,7 +1175,7 @@ def restore204(r,a,helper=None,revival=False):
     if revival:
         pos=revival_ground2221(r,a)
         if pos is None:return False
-    a.update(caught=False,eliminated=False,rescues=1,rescueProgress=0.,restraintTime225=None,restraintRunning225=False,tagGrace=2.,vy=0.,energy=1.,extraJump=max_air(a))
+    a.update(caught=False,eliminated=False,hp=3,rescues=a.get('rescues',0)+1,rescueProgress=0.,restraintTime225=None,restraintRunning225=False,tagGrace=2.,vy=0.,energy=1.,extraJump=max_air(a))
     a['tele']+=1
     if revival:
         a.update(x=pos[0],y=pos[1],ground=True,slide=0.,knock=0.,knockTime=0.,prideBoostTime=0.)
@@ -1186,29 +1187,19 @@ def restore204(r,a,helper=None,revival=False):
     return True
 
 def crystals204(r):
-    # Pride Oni can collect even when the runner bank is full.
-    b=r['b']
-    if b.get('character')=='purple' and not b.get('caught') and b['slot'] not in r.get('departed',set()) and not embedded_in_stage(b):
-        for c in r.get('crystals',[])[:]:
-            if point_rect_dist(c['x'],c['y'],box(b))<11:
-                r['crystals'].remove(c);b['prideCount224']=b.get('prideCount224',0)+1;event(r,'crystal');fx(r,c['x'],c['y'],24,'#c995ff')
-                for q in r['actors'].values():
-                    if q['kind']=='runner':q['prideEnemyTime']=2.;q['prideSlow224']=grow(b,.8,.6)
-    crystals=r.setdefault('crystals',[]);r.setdefault('crystalBank',0)
-    if r['crystalBank']<BALANCE['crystalCapacity']:
-        for c in crystals[:]:
-            if r['crystalBank']>=BALANCE['crystalCapacity']:break
-            q=next((a for a in alive(r) if a['slot'] not in r.get('departed',set()) and not embedded_in_stage(a) and point_rect_dist(c['x'],c['y'],box(a))<11),None)
-            if q is not None:
-                crystals.remove(c);r['crystalBank']+=1;event(r,'crystal');fx(r,c['x'],c['y'],24,'#8cecff')
-                if q.get('character')=='purple':q['prideBoostTime']=grow(q,4.,5.);q['prideCount224']=q.get('prideCount224',0)+1
-    stack=r.setdefault('eliminatedOrder',[])
-    while stack and (not r['actors'][stack[-1]].get('eliminated') or stack[-1] in r.get('departed',set())):stack.pop()
-    while r['crystalBank']>=BALANCE['crystalReviveCost'] and stack and alive(r):
-        slot=stack[-1]
-        if not restore204(r,r['actors'][slot],revival=True):break
-        stack.pop();r['crystalBank']-=BALANCE['crystalReviveCost']
-        while stack and (not r['actors'][stack[-1]].get('eliminated') or stack[-1] in r.get('departed',set())):stack.pop()
+    # Revival is disabled. Crystals only serve Pride's existing powers.
+    b=r['b'];crystals=r.setdefault('crystals',[])
+    for c in crystals[:]:
+        for q in [b,*alive(r)]:
+            if q.get('character')!='purple' or q.get('caught') or q['slot'] in r.get('departed',set()) or embedded_in_stage(q):continue
+            if point_rect_dist(c['x'],c['y'],box(q))>=11:continue
+            crystals.remove(c);q['prideCount224']=q.get('prideCount224',0)+1;event(r,'crystal');fx(r,c['x'],c['y'],24,'#c995ff')
+            if q is b:
+                for a in r['actors'].values():
+                    if a['kind']=='runner':a['prideEnemyTime']=2.;a['prideSlow224']=grow(b,.8,.6)
+            else:q['prideBoostTime']=grow(q,4.,5.)
+            break
+    r['crystalBank']=0
     if r['ticks']%60==0:spawn_crystals204(r)
 
 # Experimental projectile-only capture. All times are simulation ticks.
@@ -1317,33 +1308,24 @@ def update_effects(r):
     new_effects(r)
     for a in runners:
         if a['slot'] in shot_hits:
-            a['caught']=True; a['tele']+=1; a['rescueNeed']=grow(b,4.,6.) if b.get('character')=='pink' else 1.2; a['eliminated']=bool(a.get('rescues',0));
+            a['hp']=max(0,a.get('hp',3)-1)
+            if a['hp']>0:
+                event(r,'shotHit2211');fx(r,*center(a),24,'#ffb36d');continue
+            a['caught']=True; a['tele']+=1; a['rescueNeed']=grow(b,4.,6.) if b.get('character')=='pink' else 1.2; a['eliminated']=False
             instant=a.get('character')=='pink' and a.get('level')==10 and not a.get('instant224')
-            a['restraintTime225']=18. if b.get('character')=='pink' and b.get('level')==10 and not a['eliminated'] and not instant else None
+            a['restraintTime225']=None # permanent elimination suspended in HP mode
             a['restraintRunning225']=False
             if instant:a['instant224']=True;a['eliminated']=False
-            if a['eliminated']:r.setdefault('eliminatedOrder',[]).append(a['slot'])
             if b.get('character')=='pink':b['reviraSlowTime']=grow(b,7.,6.)
             a['prideBoostTime']=0.
             a['rescueProgress']=0.;a['ghost']=0; event(r,'tag'); r['fx'].append(dict(kind='capture',x=center(a)[0],y=center(a)[1],r=64,t=.65,color=RED));
             if a['slot'] in r.get('stats',{}): r['stats'][a['slot']]['caughtAt']=r['ticks']/60
             if instant:
                 used=a.get('rescues',0);restore204(r,a);a['rescues']=used;event(r,'instantRevive224');r['fx'].append(dict(kind='instantRevive224',x=a['x'],y=a['y']-a['size'],r=40,t=1.5,color='#8fffc5'))
-    # A Lv.10 Revira Oni's restraint counts only while at least 400px away.
-    for captive in r['actors'].values():
-        if not captive.get('caught') or captive.get('eliminated') or captive.get('restraintTime225') is None or captive['slot'] in r.get('departed',set()):continue
-        captive['restraintRunning225']=distance(center(captive),center(b))>=400-1e-7
-        if captive['restraintRunning225']:
-            captive['restraintTime225']=max(0.,captive['restraintTime225']-DT)
-            if captive['restraintTime225']<=1e-8:
-                captive.update(eliminated=True,restraintTime225=None,restraintRunning225=False,rescueProgress=0.)
-                r.setdefault('eliminatedOrder',[]).append(captive['slot'])
-                captive['tele']+=1
-                event(r,'timedCapture225');r['fx'].append(dict(kind='timedCapture225',x=captive['x'],y=captive['y']-captive['size'],r=40,t=1.5,color='#ffb6d9'))
-    # A captive is visible, immobile and can be rescued once by a teammate.
+    # Captives remain rescuable without limit; timed elimination is suspended.
     # All captives lose immediately, before any rescue can complete.
     if alive(r):
-        for captive in (q for q in r['actors'].values() if q.get('caught') and not q.get('eliminated') and q.get('rescues',0)<1 and q['slot'] not in r.get('departed',set())):
+        for captive in (q for q in r['actors'].values() if q.get('caught') and not q.get('eliminated') and q['slot'] not in r.get('departed',set())):
             helpers=[q for q in alive(r) if q['slot'] not in r.get('departed',set()) and overlap(box(q),box(captive)) and not embedded_in_stage(q) and not embedded_in_stage(captive) and not any(max(box(q)[0],box(captive)[0])<l+w and min(box(q)[2],box(captive)[2])>l and ((q['y']-q['size']/2<t)!=(captive['y']-captive['size']/2<t)) for i,(l,t,w,h) in enumerate(PLATFORMS) if i in ACTIVE_IDS and i in RULES.get(ACTIVE_MAP,{}).get('oneWay',[]))]
             helper=max(helpers,key=lambda q:(q.get('character')=='pink',q.get('level',1))) if helpers else None
             if helper is not None:
@@ -1620,7 +1602,7 @@ def remove_room(r,reason):
 # ---------------------------------------------------------------------------
 WATCHERS={}
 def watch_frame(r):
-    actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],caught=bool(a.get('caught')),eliminated=bool(a.get('eliminated')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),character=a.get('character'),level=a.get('level',1),near224=a.get('near224',0),normSlow224=a.get('normSlow224',1),prideCount224=a.get('prideCount224',0),rescues=a.get('rescues',0),rescueProgress=a.get('rescueProgress',0),rescueNeed=a.get('rescueNeed',1.2),restraintTime225=a.get('restraintTime225'),restraintRunning225=a.get('restraintRunning225',False),energy=a.get('energy',1),extraJump=a.get('extraJump',1),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime','prideBoostTime','reviraSlowTime','prideEnemyTime')}) for i,a in r['actors'].items()]
+    actors=[dict(x=round(a['x'],1),y=round(a['y'],1),size=a['size'],kind=a['kind'],hp=a.get('hp'),caught=bool(a.get('caught')),eliminated=bool(a.get('eliminated')),name='CPU' if a.get('bot') else r['player_names'].get(i,''),skin=a.get('skin'),character=a.get('character'),level=a.get('level',1),near224=a.get('near224',0),normSlow224=a.get('normSlow224',1),prideCount224=a.get('prideCount224',0),rescues=a.get('rescues',0),rescueProgress=a.get('rescueProgress',0),rescueNeed=a.get('rescueNeed',1.2),restraintTime225=a.get('restraintTime225'),restraintRunning225=a.get('restraintRunning225',False),energy=a.get('energy',1),extraJump=a.get('extraJump',1),slot=i,face=a.get('face',1),**{k:round(a.get(k,0) or 0,2) for k in ('slow','shieldSlow','stun','shield','boost','dash','wrap','ghost','knockTime','prideBoostTime','reviraSlowTime','prideEnemyTime')}) for i,a in r['actors'].items()]
     return dict(type='watch_state',gameRate=GAME_RATE,crystals=r.get('crystals',[]),crystalBank=r.get('crystalBank',0),map=r['active_map'],tick=r['ticks'],elapsed=round(r['ticks']/60,3),limit=r['limit'],winner=r['winner'],actors=actors,shots=[dict(kind='capture227',x=round(x['x'],1),y=round(x['y'],1),d=x['d'],radius=x.get('radius',SHOT_RADIUS)) for x in r['shots']],fx=r['fx'][:16],blockades=r['blockades'][:8],events=r['events'][:16])
 
 async def persist_replay(data):
